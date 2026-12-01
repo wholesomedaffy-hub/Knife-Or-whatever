@@ -21,7 +21,11 @@ local CFG = {
 	BUTTON_TEXT = "AutoShoot",
 	-- tombol keyboard (PC) untuk ON/OFF; isi nil untuk menonaktifkan
 	TOGGLE_KEY = Enum.KeyCode.K,
+	-- saat shiftlock aktif: putar kamera ke musuh supaya crosshair tengah mengenai dia
+	SHIFTLOCK_CAMERA_AIM = true,
 }
+
+local AIM_BIND_NAME = "KvGAutoShootAim"
 
 local function req(inst)
 	local ok, m = pcall(require, inst)
@@ -104,8 +108,11 @@ end
 local lastStatus = "idle"
 local fireCount = 0
 local lastTeam = nil
+-- bagian tubuh musuh yang sedang diikuti kamera (hanya di shiftlock); diisi step(), dipakai renderAim()
+local aimPart = nil
 
 local function step()
+	aimPart = nil
 	local gunState = GunSys.get()
 	if not (gunState and gunState.equipped) then lastStatus = "no gun equipped"; return end
 	local tool = gunState.equipped
@@ -138,7 +145,7 @@ local function step()
 				if part then
 					local d = (screen - center).Magnitude
 					if not bestDist or d < bestDist then
-						best, bestDist = { player = p, char = ec, screen = screen }, d
+						best, bestDist = { player = p, char = ec, part = part, screen = screen }, d
 					end
 				end
 			end
@@ -150,10 +157,13 @@ local function step()
 	local aimScreen = best.screen
 	if isInShiftlock() then
 		-- di shiftlock game memaksa bidikan ke tengah layar (WeaponAim.point)
+		if CFG.SHIFTLOCK_CAMERA_AIM then aimPart = best.part end
 		local ray = cam:ViewportPointToRay(center.X, center.Y)
 		local hit = WeaponRaycast.cast(ray.Origin, ray.Direction * range, WeaponRaycast.parameters(char), true)
 		if not (hit and hit.Instance:IsDescendantOf(best.char)) then
-			lastStatus = "enemy visible, crosshair not on enemy (shiftlock)"; return
+			lastStatus = CFG.SHIFTLOCK_CAMERA_AIM and "turning camera to enemy (shiftlock)"
+				or "enemy visible, crosshair not on enemy (shiftlock)"
+			return
 		end
 		aimScreen = center
 	end
@@ -161,6 +171,15 @@ local function step()
 	GunSys.primary(aimScreen)
 	fireCount += 1
 	lastStatus = "fired at " .. best.player.Name
+end
+
+-- dipanggil tiap frame render, tepat setelah script kamera game
+local function renderAim()
+	local part = aimPart
+	if not part or not part.Parent then return end
+	local cam = workspace.CurrentCamera
+	if not cam then return end
+	cam.CFrame = CFrame.lookAt(cam.CFrame.Position, part.Position)
 end
 
 -- ===== kontrol on/off + tombol =====
@@ -181,13 +200,16 @@ function M.Enable()
 	enabled = true
 	conn = RunService.Heartbeat:Connect(function()
 		local ok, err = pcall(step)
-		if not ok then lastStatus = "error: " .. tostring(err) end
+		if not ok then lastStatus = "error: " .. tostring(err); aimPart = nil end
 	end)
+	RunService:BindToRenderStep(AIM_BIND_NAME, Enum.RenderPriority.Camera.Value + 1, renderAim)
 	refreshButton()
 end
 function M.Disable()
 	enabled = false
 	if conn then conn:Disconnect(); conn = nil end
+	pcall(RunService.UnbindFromRenderStep, RunService, AIM_BIND_NAME)
+	aimPart = nil
 	lastStatus = "disabled"
 	refreshButton()
 end
