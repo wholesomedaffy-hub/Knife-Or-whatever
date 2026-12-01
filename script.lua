@@ -3,6 +3,7 @@
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
 local lp = Players.LocalPlayer
 
 local genv = (getgenv and getgenv()) or _G
@@ -18,6 +19,8 @@ local CFG = {
 	-- urutan bagian tubuh yang dicoba untuk dibidik
 	AIM_PARTS = { "Head", "UpperTorso", "Torso", "HumanoidRootPart" },
 	BUTTON_TEXT = "AutoShoot",
+	-- tombol keyboard (PC) untuk ON/OFF; isi nil untuk menonaktifkan
+	TOGGLE_KEY = Enum.KeyCode.K,
 }
 
 local function req(inst)
@@ -161,12 +164,13 @@ local function step()
 end
 
 -- ===== kontrol on/off + tombol =====
-local conn, gui, button
+local conn, gui, button, keyConn
 local enabled = false
 
 local function refreshButton()
 	if button then
-		button.Text = CFG.BUTTON_TEXT .. ": " .. (enabled and "ON" or "OFF")
+		local keyHint = CFG.TOGGLE_KEY and (" [" .. CFG.TOGGLE_KEY.Name .. "]") or ""
+		button.Text = CFG.BUTTON_TEXT .. keyHint .. ": " .. (enabled and "ON" or "OFF")
 		button.BackgroundColor3 = enabled and Color3.fromRGB(40, 160, 80) or Color3.fromRGB(160, 50, 50)
 	end
 end
@@ -195,6 +199,7 @@ function M.Status()
 end
 function M.Destroy()
 	M.Disable()
+	if keyConn then keyConn:Disconnect(); keyConn = nil end
 	if gui then gui:Destroy(); gui = nil; button = nil end
 	if genv.KvG_AutoShoot == M then genv.KvG_AutoShoot = nil end
 end
@@ -207,7 +212,7 @@ gui.ResetOnSpawn = false
 gui.DisplayOrder = 100
 gui.Parent = parent
 button = Instance.new("TextButton")
-button.Size = UDim2.fromOffset(130, 38)
+button.Size = UDim2.fromOffset(170, 38)
 button.Position = UDim2.new(0, 12, 0.5, 0)
 button.TextColor3 = Color3.new(1, 1, 1)
 button.Font = Enum.Font.GothamBold
@@ -215,6 +220,12 @@ button.TextSize = 14
 button.BorderSizePixel = 0
 button.Parent = gui
 button.Activated:Connect(M.Toggle)
+
+if CFG.TOGGLE_KEY then
+	keyConn = UserInputService.InputBegan:Connect(function(input, gameProcessed)
+		if not gameProcessed and input.KeyCode == CFG.TOGGLE_KEY then M.Toggle() end
+	end)
+end
 
 genv.KvG_AutoShoot = M
 if CFG.START_ENABLED then M.Enable() else M.Disable() end
