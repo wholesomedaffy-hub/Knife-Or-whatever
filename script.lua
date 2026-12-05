@@ -1,17 +1,37 @@
- KvG Menu v3 - AutoShoot (OP) + AutoKnife (auto-equip + tebas) + Aimbot (redirect klik manual, OP)
--- Perubahan dari v2: lihat catatan "FIX" / "OP" di komentar tiap bagian.
+-- KvG Menu v3 - AutoShoot (OP) + AutoKnife (auto-equip + tebas) + Aimbot (redirect klik manual, OP)
+-- Fixed loader compatibility: tunggu game:IsLoaded(), WaitForChild aman, fallback jika require() dibatasi executor.
+if not game:IsLoaded() then
+	game.Loaded:Wait()
+end
+
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
-local lp = Players.LocalPlayer
+local lp = Players.LocalPlayer or Players.PlayerAdded:Wait()
 local genv = (getgenv and getgenv()) or _G
 
 for _, name in ipairs({ "KvG_Menu", "KvG_AutoShoot", "KvG_AutoKnife", "KvG_Aimbot", "KvG_Shared" }) do
-	if genv[name] then pcall(function() if genv[name].Destroy then genv[name].Destroy() end end); genv[name] = nil end
+	if genv[name] then
+		pcall(function()
+			if genv[name].Destroy then genv[name].Destroy() end
+		end)
+		genv[name] = nil
+	end
+end
+
+local function findPath(root, timeout, ...)
+	local cur = root
+	for i = 1, select("#", ...) do
+		if not cur then return nil end
+		local seg = select(i, ...)
+		cur = cur:FindFirstChild(seg) or cur:WaitForChild(seg, timeout or 5)
+	end
+	return cur
 end
 
 local function req(inst)
+	if not inst then return nil end
 	local ok, m = pcall(require, inst)
 	return ok and m or nil
 end
@@ -19,25 +39,26 @@ end
 ----------------------------------------------------------------------------------------
 -- SHARED: snapshot pertandingan (di-cache, FIX getgc dipanggil tiap frame) +
 --         flag internalFire (FIX AutoShoot dan Aimbot saling tabrak lewat hook yang sama) +
---         pencarian part musuh yang kelihatan, dengan sampling beberapa titik per part (OP:
---         cukup sedikit bagian kelihatan -> dianggap valid, bukan cuma titik tengah part)
+--         pencarian part musuh yang kelihatan, dengan sampling beberapa titik per part
 ----------------------------------------------------------------------------------------
 local Shared = {}
 genv.KvG_Shared = Shared
-Shared.internalFire = false -- true selagi AutoShoot/AutoKnife memanggil GunSys.primary/KnifeSys.primary
-                             -- sendiri, supaya hook Aimbot cuma lewatkan saja, tidak hitung ulang
-                             -- target + dice roll (ini penyebab utama bentrok v2).
+Shared.internalFire = false
 
-local MatchState = req(RS.Client.Systems.Matches.MatchState)
-local WeaponRaycast = req(RS.Shared.Util.WeaponRaycast)
-assert(MatchState and MatchState.get, "KvG: Systems.Matches.MatchState tidak ditemukan")
-assert(WeaponRaycast and WeaponRaycast.cast and WeaponRaycast.parameters, "KvG: WeaponRaycast tidak ditemukan")
+local MatchState = req(findPath(RS, 5, "Client", "Systems", "Matches", "MatchState"))
+local WeaponRaycast = req(findPath(RS, 5, "Shared", "Util", "WeaponRaycast"))
+local hasCustomRaycast = WeaponRaycast ~= nil and type(WeaponRaycast.cast) == "function" and type(WeaponRaycast.parameters) == "function"
+
+if not (MatchState and type(MatchState.get) == "function") then
+	warn("KvG: MatchState require gagal/kosong, memakai fallback scanGC()")
+end
+if not hasCustomRaycast then
+	warn("KvG: WeaponRaycast require gagal/kosong, memakai fallback workspace:Raycast()")
+end
 
 do
 	local cachedByUser, cachedAt = nil, -math.huge
-	local GC_RESCAN_INTERVAL = 1.0 -- FIX: dulu getgc(true) dipanggil tiap frame kalau MatchState.get()
-	                                -- kosong (yaitu terus-menerus di luar match) -> drop FPS parah.
-	                                -- Sekarang discan ulang paling sering sekali per detik.
+	local GC_RESCAN_INTERVAL = 1.0
 
 	local function scanGC()
 		if type(getgc) ~= "function" then return nil end
@@ -48,7 +69,10 @@ do
 					local parts = rawget(t, "participants")
 					if type(parts) == "table" then
 						for _, pt in pairs(parts) do
-							if type(pt) == "table" and rawget(pt, "userId") == lp.UserId then found = t; break end
+							if type(pt) == "table" and rawget(pt, "userId") == lp.UserId then
+								found = t
+								break
+							end
 						end
 					end
 				end
@@ -58,22 +82,22 @@ do
 		return found
 	end
 
-	-- Mengembalikan { [userId] = participantTable }, atau nil kalau tidak ada info match sama sekali.
 	function Shared.GetParticipants()
-		local okReq, s = pcall(MatchState.get)
-		if okReq and type(s) == "table" and type(s.participants) == "table" then
-			for _, pt in pairs(s.participants) do
-				if type(pt) == "table" and pt.userId == lp.UserId then
-					local byUser = {}
-					for _, p2 in pairs(s.participants) do
-						if type(p2) == "table" and p2.userId ~= nil then byUser[p2.userId] = p2 end
+		if MatchState and type(MatchState.get) == "function" then
+			local okReq, s = pcall(MatchState.get)
+			if okReq and type(s) == "table" and type(s.participants) == "table" then
+				for _, pt in pairs(s.participants) do
+					if type(pt) == "table" and pt.userId == lp.UserId then
+						local byUser = {}
+						for _, p2 in pairs(s.participants) do
+							if type(p2) == "table" and p2.userId ~= nil then byUser[p2.userId] = p2 end
+						end
+						cachedByUser, cachedAt = byUser, os.clock()
+						return byUser
 					end
-					cachedByUser, cachedAt = byUser, os.clock() -- segarkan cache juga lewat jalur normal
-					return byUser
 				end
 			end
 		end
-		-- require() kosong/stale pada executor ini: pakai cadangan getgc, dengan throttle.
 		local now = os.clock()
 		if not cachedByUser or (now - cachedAt) >= GC_RESCAN_INTERVAL then
 			local snap = scanGC()
@@ -100,14 +124,20 @@ end
 function Shared.ClearLine(origin, pos, enemyChar, myChar)
 	local dir = pos - origin
 	if dir.Magnitude < 0.01 then return false end
-	local hit = WeaponRaycast.cast(origin, dir + dir.Unit * 2, WeaponRaycast.parameters(myChar), true)
-	return hit ~= nil and hit.Instance:IsDescendantOf(enemyChar)
+	local rayDir = dir + dir.Unit * 2
+	local hit
+	if hasCustomRaycast then
+		hit = WeaponRaycast.cast(origin, rayDir, WeaponRaycast.parameters(myChar), true)
+	else
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = myChar and { myChar } or {}
+		params.IgnoreWater = true
+		hit = workspace:Raycast(origin, rayDir, params)
+	end
+	return hit ~= nil and hit.Instance ~= nil and hit.Instance:IsDescendantOf(enemyChar)
 end
 
--- OP: titik sampel di sekitar tiap part (bukan cuma Position/pusatnya). Kalau SALAH SATU titik ini
--- kelihatan dan punya garis bersih dari kamera ATAU dari pivot kita (dulu v2 mewajibkan DUA-duanya
--- sekaligus, "and"), part dianggap valid untuk ditembak. Ini yang bikin "kelihatan tangan dikit"
--- sudah cukup dihitung kena, bukan cuma kalau titik tengah badan musuh kelihatan penuh.
 local SAMPLE_FRACTIONS = {
 	Vector3.new(0, 0, 0),
 	Vector3.new(0.45, 0.45, 0), Vector3.new(-0.45, 0.45, 0),
@@ -154,7 +184,6 @@ function Shared.FindVisiblePart(cam, myChar, enemyChar, range, partNames, weight
 	return last.part, last.screen
 end
 
--- bungkus pemanggilan fungsi "primary" supaya Aimbot tahu ini tembakan terprogram, bukan klik manual
 function Shared.CallAsInternal(fn, ...)
 	Shared.internalFire = true
 	local ok, err = pcall(fn, ...)
@@ -162,17 +191,20 @@ function Shared.CallAsInternal(fn, ...)
 	if not ok then error(err, 0) end
 end
 
+local buildErrors = {}
 local function safeBuild(label, builder)
 	local ok, result = pcall(builder)
 	if ok then return result end
-	warn("KvG: gagal membuat " .. label .. ": " .. tostring(result))
+	local msg = label .. ": " .. tostring(result)
+	table.insert(buildErrors, msg)
+	warn("KvG: gagal membuat " .. msg)
 	return nil
 end
 
 ----------------------------------------------------------------------------------------
--- ENGINE: AUTOSHOOT (OP: default 100% kena, sampling titik, tetap bisa diturunkan di menu)
+-- ENGINE: AUTOSHOOT
 ----------------------------------------------------------------------------------------
-local AutoShoot = safeBuild("AutoShoot", function() return (function()
+local AutoShoot = safeBuild("AutoShoot", function()
 	local CFG = {
 		START_ENABLED = true,
 		FALLBACK_RANGE = 300,
@@ -180,15 +212,15 @@ local AutoShoot = safeBuild("AutoShoot", function() return (function()
 		AIM_PART_WEIGHTS = { Head = 1, UpperTorso = 3, Torso = 3, HumanoidRootPart = 2 },
 		TOGGLE_KEY = Enum.KeyCode.K,
 		SHIFTLOCK_CAMERA_AIM = true,
-		HIT_CHANCE_PERCENT = 100, -- OP: default full kena; masih bisa diturunkan dari menu kalau mau
-		MISS_OFFSET_STUDS = 1.5,  -- dipakai hanya kalau persen kena diturunkan manual di bawah 100
+		HIT_CHANCE_PERCENT = 100,
+		MISS_OFFSET_STUDS = 1.5,
 	}
 	local AIM_BIND_NAME = "KvGAutoShootAim"
 
-	local GunSys = req(RS.Client.Systems.Gun)
-	local WeaponCodec = req(RS.Shared.Util.WeaponCodec)
-	local ShiftlockStates = req(RS.Client.Systems.Shiftlock.ShiftlockStates)
-	assert(GunSys and GunSys.get and GunSys.primary, "KvG: Systems.Gun tidak punya get/primary")
+	local GunSys = req(findPath(RS, 5, "Client", "Systems", "Gun"))
+	local WeaponCodec = req(findPath(RS, 5, "Shared", "Util", "WeaponCodec"))
+	local ShiftlockStates = req(findPath(RS, 3, "Client", "Systems", "Shiftlock", "ShiftlockStates"))
+	assert(GunSys and GunSys.get and GunSys.primary, "Systems.Gun tidak punya get/primary (cek game/require)")
 
 	local okVIM, VIM = pcall(function() return game:GetService("VirtualInputManager") end)
 	if not okVIM then VIM = nil end
@@ -198,7 +230,7 @@ local AutoShoot = safeBuild("AutoShoot", function() return (function()
 		local tool = char and char:FindFirstChildOfClass("Tool")
 		if not tool then return nil end
 		local attr = tool:GetAttribute("CombatDefinition")
-		if typeof(attr) ~= "string" then return nil end
+		if typeof(attr) ~= "string" or not (WeaponCodec and WeaponCodec.decode) then return nil end
 		local ok, decoded = pcall(WeaponCodec.decode, attr)
 		if ok and type(decoded) == "table" and decoded.kind == "Gun" then return tool end
 		return nil
@@ -253,7 +285,8 @@ local AutoShoot = safeBuild("AutoShoot", function() return (function()
 		if tool:GetAttribute("CanUse") ~= true then lastStatus = "weapon not usable (CanUse false)"; return end
 		if stateValid then
 			if gunState.nextAttackAt and workspace:GetServerTimeNow() < gunState.nextAttackAt then
-				lastStatus = "cooldown"; return
+				lastStatus = "cooldown"
+				return
 			end
 		else
 			if not VIM then lastStatus = "state GunSys kosong dan VirtualInputManager tidak ada"; return end
@@ -372,8 +405,15 @@ local AutoShoot = safeBuild("AutoShoot", function() return (function()
 	end
 	function M.Toggle() if enabled then M.Disable() else M.Enable() end end
 	function M.Status()
-		return { enabled = enabled, status = lastStatus, shots = fireCount, hits = hitShots, misses = missShots,
-			team = lastTeam, hitChance = CFG.HIT_CHANCE_PERCENT }
+		return {
+			enabled = enabled,
+			status = lastStatus,
+			shots = fireCount,
+			hits = hitShots,
+			misses = missShots,
+			team = lastTeam,
+			hitChance = CFG.HIT_CHANCE_PERCENT,
+		}
 	end
 	function M.GetHitChance() return CFG.HIT_CHANCE_PERCENT end
 	function M.SetHitChance(n)
@@ -393,23 +433,13 @@ local AutoShoot = safeBuild("AutoShoot", function() return (function()
 	end
 	if CFG.START_ENABLED then M.Enable() else M.Disable() end
 	return M
-end)() end)
+end)
 if AutoShoot then genv.KvG_AutoShoot = AutoShoot end
 
 ----------------------------------------------------------------------------------------
--- ENGINE: AUTOKNIFE (FIX bug onScreen selalu nil + tambahan auto-equip pisau saat musuh deket)
+-- ENGINE: AUTOKNIFE
 ----------------------------------------------------------------------------------------
--- CATATAN ASUMSI (belum diverifikasi di build sekarang): auto-equip di bawah pakai
--- Humanoid:EquipTool(tool), API Roblox standar untuk Tool/Backpack. Game ini punya
--- Systems.Gun/Systems.Knife dengan method get()/primary() sendiri, jadi ADA KEMUNGKINAN
--- ganti senjata sebenarnya lewat remote/event custom, bukan lewat Backpack biasa, dan
--- EquipTool() ini bisa saja tidak berefek atau malah di-reject server. Cara cek cepat:
--- equip manual pisau sekali lewat tombol game aslinya, lalu di konsol cek
--- `workspace:GetService("Players").LocalPlayer.Character.Humanoid.Changed` atau pasang
--- breakpoint/log di remote yang terpanggil saat itu (lihat RS.Client.Systems.Knife di
--- Explorer) untuk tahu nama remote-nya; kalau beda, auto-equip harus memanggil remote itu,
--- bukan EquipTool.
-local AutoKnife = safeBuild("AutoKnife", function() return (function()
+local AutoKnife = safeBuild("AutoKnife", function()
 	local CFG = {
 		START_ENABLED = true,
 		TOGGLE_KEY = Enum.KeyCode.J,
@@ -418,12 +448,12 @@ local AutoKnife = safeBuild("AutoKnife", function() return (function()
 		FALLBACK_MELEE_RANGE = 6,
 		FALLBACK_MELEE_WIDTH = 2.5,
 		AUTO_EQUIP = true,
-		AUTO_EQUIP_RANGE = 12, -- jarak musuh (studs) supaya pisau otomatis dikeluarkan dari backpack
+		AUTO_EQUIP_RANGE = 12,
 	}
 
-	local KnifeSys = req(RS.Client.Systems.Knife)
-	local WeaponCodec = req(RS.Shared.Util.WeaponCodec)
-	assert(KnifeSys and KnifeSys.get and KnifeSys.primary, "KvG: Systems.Knife tidak punya get/primary")
+	local KnifeSys = req(findPath(RS, 5, "Client", "Systems", "Knife"))
+	local WeaponCodec = req(findPath(RS, 5, "Shared", "Util", "WeaponCodec"))
+	assert(KnifeSys and KnifeSys.get and KnifeSys.primary, "Systems.Knife tidak punya get/primary (cek game/require)")
 
 	local defCache = setmetatable({}, { __mode = "k" })
 	local function weaponDef(tool)
@@ -444,7 +474,7 @@ local AutoKnife = safeBuild("AutoKnife", function() return (function()
 
 	local function isKnifeTool(tool)
 		local attr = tool:GetAttribute("CombatDefinition")
-		if typeof(attr) ~= "string" then return false end
+		if typeof(attr) ~= "string" or not (WeaponCodec and WeaponCodec.decode) then return false end
 		local ok, decoded = pcall(WeaponCodec.decode, attr)
 		return ok and type(decoded) == "table" and decoded.kind == "Knife"
 	end
@@ -552,7 +582,6 @@ local AutoKnife = safeBuild("AutoKnife", function() return (function()
 		if me.teamId == nil then lastStatus = "own teamId missing in snapshot"; return end
 		lastTeam = tostring(me.teamId)
 
-		-- auto-equip: pisau keluar sendiri begitu musuh dalam jangkauan, baru lanjut logika tebas
 		if not tool and CFG.AUTO_EQUIP then
 			local dist = nearestEnemyDist(char, byUser, me)
 			if dist and dist <= CFG.AUTO_EQUIP_RANGE then
@@ -564,7 +593,7 @@ local AutoKnife = safeBuild("AutoKnife", function() return (function()
 						autoEquipCount += 1
 						lastStatus = "auto-equip pisau (musuh " .. string.format("%.1f", dist) .. " studs)"
 					else
-						lastStatus = "auto-equip gagal (lihat catatan asumsi di source)"
+						lastStatus = "auto-equip gagal"
 					end
 				end
 			else
@@ -582,7 +611,7 @@ local AutoKnife = safeBuild("AutoKnife", function() return (function()
 		if inMeleeArc(char, bestPart.Position, def) then
 			local cam = workspace.CurrentCamera
 			local v, onScreen
-			if cam then v, onScreen = cam:WorldToViewportPoint(bestPart.Position) end -- FIX: dulu "cam and cam:WorldToViewportPoint(...)" memotong onScreen jadi nil terus
+			if cam then v, onScreen = cam:WorldToViewportPoint(bestPart.Position) end
 			Shared.CallAsInternal(KnifeSys.primary, onScreen and Vector2.new(v.X, v.Y) or nil)
 			meleeCount += 1
 			lastStatus = "stabbed " .. best.Name
@@ -623,31 +652,29 @@ local AutoKnife = safeBuild("AutoKnife", function() return (function()
 	end
 	if CFG.START_ENABLED then M.Enable() else M.Disable() end
 	return M
-end)() end)
+end)
 if AutoKnife then genv.KvG_AutoKnife = AutoKnife end
 
 ----------------------------------------------------------------------------------------
--- ENGINE: AIMBOT (redirect klik manual) - FIX: lewati klik yang berasal dari AutoShoot/AutoKnife
--- (Shared.internalFire), FIX: varargs tidak lagi dibuang, FIX: restorefunction dipakai kalau ada,
--- OP: default 100% kena + sampling titik lewat Shared.FindVisiblePart
+-- ENGINE: AIMBOT
 ----------------------------------------------------------------------------------------
-local Aimbot = safeBuild("Aimbot", function() return (function()
+local Aimbot = safeBuild("Aimbot", function()
 	local CFG = {
 		START_ENABLED = true,
 		TOGGLE_KEY = Enum.KeyCode.L,
 		AIM_PARTS = { "Head", "UpperTorso", "Torso", "HumanoidRootPart" },
 		AIM_PART_WEIGHTS = { Head = 1, UpperTorso = 3, Torso = 3, HumanoidRootPart = 2 },
 		FALLBACK_RANGE = 300,
-		HIT_CHANCE_PERCENT = 100, -- OP: default full kena
+		HIT_CHANCE_PERCENT = 100,
 		MISS_OFFSET_STUDS = 1.5,
 	}
 
 	local hookOk = type(hookfunction) == "function" and type(newcclosure) == "function"
 
-	local GunSys = req(RS.Client.Systems.Gun)
-	local WeaponCodec = req(RS.Shared.Util.WeaponCodec)
-	local ShiftlockStates = req(RS.Client.Systems.Shiftlock.ShiftlockStates)
-	assert(GunSys and GunSys.get and GunSys.primary, "KvG: Systems.Gun tidak punya get/primary")
+	local GunSys = req(findPath(RS, 5, "Client", "Systems", "Gun"))
+	local WeaponCodec = req(findPath(RS, 5, "Shared", "Util", "WeaponCodec"))
+	local ShiftlockStates = req(findPath(RS, 3, "Client", "Systems", "Shiftlock", "ShiftlockStates"))
+	assert(GunSys and GunSys.get and GunSys.primary, "Systems.Gun tidak punya get/primary (cek game/require)")
 
 	local rangeCache = setmetatable({}, { __mode = "k" })
 	local function weaponRange(tool)
@@ -734,15 +761,13 @@ local Aimbot = safeBuild("Aimbot", function() return (function()
 	local function installHook()
 		if hooked then return end
 		originalFn = hookfunction(GunSys.primary, newcclosure(function(screenPos, ...)
-			-- FIX: kalau tembakan ini datang dari AutoShoot/AutoKnife sendiri, jangan hitung ulang
-			-- target/dice roll di sini juga -- itu yang bikin v2 "bentrok" dan kelihatan aneh.
 			if Shared.internalFire then
 				return originalFn(screenPos, ...)
 			end
 			local ok, result = pcall(computeRedirect, screenPos)
 			local redirected = ok and result or screenPos
 			if not ok then lastStatus = "error saat redirect: " .. tostring(result) end
-			return originalFn(redirected, ...) -- FIX: dulu "..." dibuang, argumen tambahan (kalau ada) hilang
+			return originalFn(redirected, ...)
 		end))
 		hooked = true
 	end
@@ -750,7 +775,7 @@ local Aimbot = safeBuild("Aimbot", function() return (function()
 	local function removeHook()
 		if not hooked then return end
 		if type(restorefunction) == "function" then
-			pcall(restorefunction, GunSys.primary) -- FIX: lebih andal daripada hookfunction balik, kalau tersedia
+			pcall(restorefunction, GunSys.primary)
 		else
 			pcall(hookfunction, GunSys.primary, originalFn)
 		end
@@ -794,15 +819,17 @@ local Aimbot = safeBuild("Aimbot", function() return (function()
 	end
 	if CFG.START_ENABLED then M.Enable() else M.Disable() end
 	return M
-end)() end)
+end)
 if Aimbot then genv.KvG_Aimbot = Aimbot end
 
 ----------------------------------------------------------------------------------------
--- MENU UI (sama seperti v2, tapi: FIX dragConn sekarang diputus di Destroy, dan tiap
--- halaman cuma dibuat kalau engine-nya berhasil dibangun -- FIX init setengah jalan)
+-- MENU UI
 ----------------------------------------------------------------------------------------
 local okParent, parent = pcall(function() return gethui and gethui() end)
-if not (okParent and parent) then parent = lp:WaitForChild("PlayerGui") end
+if not (okParent and parent) then
+	local okCore, coreGui = pcall(function() return game:GetService("CoreGui") end)
+	parent = (okCore and coreGui) or lp:WaitForChild("PlayerGui")
+end
 
 local gui = Instance.new("ScreenGui")
 gui.Name = "KvGMenu"
@@ -953,6 +980,22 @@ if Aimbot then aimbotPage, aimbotBtn, aimbotStatus = makePage(Aimbot, true) else
 if knifePage then knifePage.Visible = false end
 if aimbotPage then aimbotPage.Visible = false end
 
+if not (AutoShoot or AutoKnife or Aimbot) then
+	tabBar.Visible = false
+	local errLabel = Instance.new("TextLabel")
+	errLabel.Size = UDim2.new(1, -16, 1, -16)
+	errLabel.Position = UDim2.new(0, 8, 0, 8)
+	errLabel.BackgroundTransparency = 1
+	errLabel.TextColor3 = Color3.fromRGB(255, 110, 110)
+	errLabel.Font = Enum.Font.Code
+	errLabel.TextSize = 12
+	errLabel.TextXAlignment = Enum.TextXAlignment.Left
+	errLabel.TextYAlignment = Enum.TextYAlignment.Top
+	errLabel.TextWrapped = true
+	errLabel.Text = "KvG gagal init semua engine:\n" .. table.concat(buildErrors, "\n")
+	errLabel.Parent = panel
+end
+
 local function setTab(active)
 	if shootPage then shootPage.Visible = active == "shoot" end
 	if knifePage then knifePage.Visible = active == "knife" end
@@ -966,7 +1009,6 @@ tabKnife.Activated:Connect(function() if knifePage then setTab("knife") end end)
 tabAimbot.Activated:Connect(function() if aimbotPage then setTab("aimbot") end end)
 setTab(AutoShoot and "shoot" or (AutoKnife and "knife") or "aimbot")
 
--- drag pill: FIX dragChangedConn sekarang disimpan dan diputus di Destroy (dulu bocor)
 local dragChangedConn, dragInputChangedConn
 do
 	local dragging = false
