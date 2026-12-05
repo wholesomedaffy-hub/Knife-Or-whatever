@@ -1,4 +1,5 @@
--- KvG Menu v2 - AutoShoot (persentase kena bisa diatur) + AutoKnife (tebas saja, lempar dihapus) + Aimbot (redirect klik manual)
+ KvG Menu v3 - AutoShoot (OP) + AutoKnife (auto-equip + tebas) + Aimbot (redirect klik manual, OP)
+-- Perubahan dari v2: lihat catatan "FIX" / "OP" di komentar tiap bagian.
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -6,8 +7,8 @@ local UserInputService = game:GetService("UserInputService")
 local lp = Players.LocalPlayer
 local genv = (getgenv and getgenv()) or _G
 
-for _, name in ipairs({ "KvG_Menu", "KvG_AutoShoot", "KvG_AutoKnife", "KvG_Aimbot" }) do
-	if genv[name] then pcall(genv[name].Destroy); genv[name] = nil end
+for _, name in ipairs({ "KvG_Menu", "KvG_AutoShoot", "KvG_AutoKnife", "KvG_Aimbot", "KvG_Shared" }) do
+	if genv[name] then pcall(function() if genv[name].Destroy then genv[name].Destroy() end end); genv[name] = nil end
 end
 
 local function req(inst)
@@ -15,8 +16,163 @@ local function req(inst)
 	return ok and m or nil
 end
 
--- ============================= ENGINE: AUTOSHOOT =============================
-local AutoShoot = (function()
+----------------------------------------------------------------------------------------
+-- SHARED: snapshot pertandingan (di-cache, FIX getgc dipanggil tiap frame) +
+--         flag internalFire (FIX AutoShoot dan Aimbot saling tabrak lewat hook yang sama) +
+--         pencarian part musuh yang kelihatan, dengan sampling beberapa titik per part (OP:
+--         cukup sedikit bagian kelihatan -> dianggap valid, bukan cuma titik tengah part)
+----------------------------------------------------------------------------------------
+local Shared = {}
+genv.KvG_Shared = Shared
+Shared.internalFire = false -- true selagi AutoShoot/AutoKnife memanggil GunSys.primary/KnifeSys.primary
+                             -- sendiri, supaya hook Aimbot cuma lewatkan saja, tidak hitung ulang
+                             -- target + dice roll (ini penyebab utama bentrok v2).
+
+local MatchState = req(RS.Client.Systems.Matches.MatchState)
+local WeaponRaycast = req(RS.Shared.Util.WeaponRaycast)
+assert(MatchState and MatchState.get, "KvG: Systems.Matches.MatchState tidak ditemukan")
+assert(WeaponRaycast and WeaponRaycast.cast and WeaponRaycast.parameters, "KvG: WeaponRaycast tidak ditemukan")
+
+do
+	local cachedByUser, cachedAt = nil, -math.huge
+	local GC_RESCAN_INTERVAL = 1.0 -- FIX: dulu getgc(true) dipanggil tiap frame kalau MatchState.get()
+	                                -- kosong (yaitu terus-menerus di luar match) -> drop FPS parah.
+	                                -- Sekarang discan ulang paling sering sekali per detik.
+
+	local function scanGC()
+		if type(getgc) ~= "function" then return nil end
+		local found
+		pcall(function()
+			for _, t in ipairs(getgc(true)) do
+				if type(t) == "table" then
+					local parts = rawget(t, "participants")
+					if type(parts) == "table" then
+						for _, pt in pairs(parts) do
+							if type(pt) == "table" and rawget(pt, "userId") == lp.UserId then found = t; break end
+						end
+					end
+				end
+				if found then break end
+			end
+		end)
+		return found
+	end
+
+	-- Mengembalikan { [userId] = participantTable }, atau nil kalau tidak ada info match sama sekali.
+	function Shared.GetParticipants()
+		local okReq, s = pcall(MatchState.get)
+		if okReq and type(s) == "table" and type(s.participants) == "table" then
+			for _, pt in pairs(s.participants) do
+				if type(pt) == "table" and pt.userId == lp.UserId then
+					local byUser = {}
+					for _, p2 in pairs(s.participants) do
+						if type(p2) == "table" and p2.userId ~= nil then byUser[p2.userId] = p2 end
+					end
+					cachedByUser, cachedAt = byUser, os.clock() -- segarkan cache juga lewat jalur normal
+					return byUser
+				end
+			end
+		end
+		-- require() kosong/stale pada executor ini: pakai cadangan getgc, dengan throttle.
+		local now = os.clock()
+		if not cachedByUser or (now - cachedAt) >= GC_RESCAN_INTERVAL then
+			local snap = scanGC()
+			cachedAt = now
+			if snap then
+				local byUser = {}
+				for _, pt in pairs(snap.participants) do
+					if type(pt) == "table" and pt.userId ~= nil then byUser[pt.userId] = pt end
+				end
+				cachedByUser = byUser
+			else
+				cachedByUser = nil
+			end
+		end
+		return cachedByUser
+	end
+end
+
+function Shared.IsAlive(char)
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	return hum ~= nil and hum.Health > 0
+end
+
+function Shared.ClearLine(origin, pos, enemyChar, myChar)
+	local dir = pos - origin
+	if dir.Magnitude < 0.01 then return false end
+	local hit = WeaponRaycast.cast(origin, dir + dir.Unit * 2, WeaponRaycast.parameters(myChar), true)
+	return hit ~= nil and hit.Instance:IsDescendantOf(enemyChar)
+end
+
+-- OP: titik sampel di sekitar tiap part (bukan cuma Position/pusatnya). Kalau SALAH SATU titik ini
+-- kelihatan dan punya garis bersih dari kamera ATAU dari pivot kita (dulu v2 mewajibkan DUA-duanya
+-- sekaligus, "and"), part dianggap valid untuk ditembak. Ini yang bikin "kelihatan tangan dikit"
+-- sudah cukup dihitung kena, bukan cuma kalau titik tengah badan musuh kelihatan penuh.
+local SAMPLE_FRACTIONS = {
+	Vector3.new(0, 0, 0),
+	Vector3.new(0.45, 0.45, 0), Vector3.new(-0.45, 0.45, 0),
+	Vector3.new(0.45, -0.45, 0), Vector3.new(-0.45, -0.45, 0),
+	Vector3.new(0, 0.45, 0), Vector3.new(0, -0.45, 0),
+}
+
+function Shared.FindVisiblePart(cam, myChar, enemyChar, range, partNames, weights)
+	local camPos = cam.CFrame.Position
+	local pivot = myChar:GetPivot().Position
+	local candidates, totalWeight = {}, 0
+	for _, name in ipairs(partNames) do
+		local part = enemyChar:FindFirstChild(name)
+		if part and part:IsA("BasePart") then
+			if (part.Position - pivot).Magnitude <= range then
+				local half = part.Size
+				local bestScreen
+				for _, frac in ipairs(SAMPLE_FRACTIONS) do
+					local samplePos = part.Position + Vector3.new(frac.X * half.X, frac.Y * half.Y, frac.Z * half.Z)
+					local v, onScreen = cam:WorldToViewportPoint(samplePos)
+					if onScreen and (Shared.ClearLine(camPos, samplePos, enemyChar, myChar)
+						or Shared.ClearLine(pivot, samplePos, enemyChar, myChar)) then
+						bestScreen = Vector2.new(v.X, v.Y)
+						break
+					end
+				end
+				if bestScreen then
+					local w = weights[name] or 1
+					if w > 0 then
+						totalWeight += w
+						table.insert(candidates, { part = part, screen = bestScreen, weight = w })
+					end
+				end
+			end
+		end
+	end
+	if #candidates == 0 or totalWeight <= 0 then return nil end
+	local r = math.random() * totalWeight
+	for _, c in ipairs(candidates) do
+		r -= c.weight
+		if r <= 0 then return c.part, c.screen end
+	end
+	local last = candidates[#candidates]
+	return last.part, last.screen
+end
+
+-- bungkus pemanggilan fungsi "primary" supaya Aimbot tahu ini tembakan terprogram, bukan klik manual
+function Shared.CallAsInternal(fn, ...)
+	Shared.internalFire = true
+	local ok, err = pcall(fn, ...)
+	Shared.internalFire = false
+	if not ok then error(err, 0) end
+end
+
+local function safeBuild(label, builder)
+	local ok, result = pcall(builder)
+	if ok then return result end
+	warn("KvG: gagal membuat " .. label .. ": " .. tostring(result))
+	return nil
+end
+
+----------------------------------------------------------------------------------------
+-- ENGINE: AUTOSHOOT (OP: default 100% kena, sampling titik, tetap bisa diturunkan di menu)
+----------------------------------------------------------------------------------------
+local AutoShoot = safeBuild("AutoShoot", function() return (function()
 	local CFG = {
 		START_ENABLED = true,
 		FALLBACK_RANGE = 300,
@@ -24,28 +180,20 @@ local AutoShoot = (function()
 		AIM_PART_WEIGHTS = { Head = 1, UpperTorso = 3, Torso = 3, HumanoidRootPart = 2 },
 		TOGGLE_KEY = Enum.KeyCode.K,
 		SHIFTLOCK_CAMERA_AIM = true,
-		-- peluang tiap tembakan "dibiarkan kena" (0-100); sisanya sengaja meleset supaya tidak 100% akurat
-		HIT_CHANCE_PERCENT = 75,
-		-- radius offset dunia (studs) saat sengaja meleset
-		MISS_OFFSET_STUDS = 3,
+		HIT_CHANCE_PERCENT = 100, -- OP: default full kena; masih bisa diturunkan dari menu kalau mau
+		MISS_OFFSET_STUDS = 1.5,  -- dipakai hanya kalau persen kena diturunkan manual di bawah 100
 	}
 	local AIM_BIND_NAME = "KvGAutoShootAim"
 
 	local GunSys = req(RS.Client.Systems.Gun)
-	local WeaponRaycast = req(RS.Shared.Util.WeaponRaycast)
 	local WeaponCodec = req(RS.Shared.Util.WeaponCodec)
 	local ShiftlockStates = req(RS.Client.Systems.Shiftlock.ShiftlockStates)
-	local MatchState = req(RS.Client.Systems.Matches.MatchState)
 	assert(GunSys and GunSys.get and GunSys.primary, "KvG: Systems.Gun tidak punya get/primary")
-	assert(WeaponRaycast and WeaponRaycast.cast and WeaponRaycast.parameters, "KvG: WeaponRaycast tidak ditemukan")
-	assert(MatchState and MatchState.get, "KvG: Systems.Matches.MatchState tidak ditemukan")
 
 	local okVIM, VIM = pcall(function() return game:GetService("VirtualInputManager") end)
 	if not okVIM then VIM = nil end
 	local lastFallbackFireAt = -math.huge
 
-	-- cadangan kalau GunSys.get().equipped kosong (sebagian executor PC memberi state yang tidak
-	-- tersambung ke game sungguhan): cari Tool di karakter yang CombatDefinition.kind == "Gun".
 	local function fallbackGunTool(char)
 		local tool = char and char:FindFirstChildOfClass("Tool")
 		if not tool then return nil end
@@ -85,97 +233,19 @@ local AutoShoot = (function()
 		return ok and v == true
 	end
 
-	local function isAlive(char)
-		local hum = char and char:FindFirstChildOfClass("Humanoid")
-		return hum ~= nil and hum.Health > 0
-	end
-
-	-- snapshot match: lewat require() kalau datanya hidup; kalau kosong/stale (beberapa executor
-	-- PC memberi salinan modul yang terputus dari game sungguhan), cari lewat getgc sebagai cadangan.
-	local function participantsByUserId()
-		local snap
-		local okReq, s = pcall(MatchState.get)
-		if okReq and type(s) == "table" and type(s.participants) == "table" then
-			for _, pt in pairs(s.participants) do
-				if type(pt) == "table" and pt.userId == lp.UserId then snap = s; break end
-			end
-		end
-		if not snap and type(getgc) == "function" then
-			pcall(function()
-				for _, t in ipairs(getgc(true)) do
-					if type(t) == "table" then
-						local parts = rawget(t, "participants")
-						if type(parts) == "table" then
-							for _, pt in pairs(parts) do
-								if type(pt) == "table" and rawget(pt, "userId") == lp.UserId then snap = t; break end
-							end
-						end
-					end
-					if snap then break end
-				end
-			end)
-		end
-		if not snap then return nil end
-		local byUser = {}
-		for _, pt in pairs(snap.participants) do
-			if type(pt) == "table" and pt.userId ~= nil then byUser[pt.userId] = pt end
-		end
-		return byUser
-	end
-
-	local function clear(origin, part, enemyChar, myChar)
-		local dir = part.Position - origin
-		if dir.Magnitude < 0.01 then return false end
-		local hit = WeaponRaycast.cast(origin, dir + dir.Unit * 2, WeaponRaycast.parameters(myChar), true)
-		return hit ~= nil and hit.Instance:IsDescendantOf(enemyChar)
-	end
-
-	local function findVisiblePart(cam, myChar, enemyChar, range)
-		local camPos = cam.CFrame.Position
-		local pivot = myChar:GetPivot().Position
-		local candidates, totalWeight = {}, 0
-		for _, name in ipairs(CFG.AIM_PARTS) do
-			local part = enemyChar:FindFirstChild(name)
-			if part and part:IsA("BasePart") then
-				local v, onScreen = cam:WorldToViewportPoint(part.Position)
-				if onScreen
-					and (part.Position - pivot).Magnitude <= range
-					and clear(camPos, part, enemyChar, myChar)
-					and clear(pivot, part, enemyChar, myChar) then
-					local w = CFG.AIM_PART_WEIGHTS[name] or 1
-					if w > 0 then
-						totalWeight += w
-						table.insert(candidates, { part = part, screen = Vector2.new(v.X, v.Y), weight = w })
-					end
-				end
-			end
-		end
-		if #candidates == 0 or totalWeight <= 0 then return nil end
-		local r = math.random() * totalWeight
-		for _, c in ipairs(candidates) do
-			r -= c.weight
-			if r <= 0 then return c.part, c.screen end
-		end
-		local last = candidates[#candidates]
-		return last.part, last.screen
-	end
-
 	local lastStatus = "idle"
 	local fireCount, hitShots, missShots = 0, 0, 0
 	local lastTeam = nil
 	local aimPart, aimOffset = nil, Vector3.new()
 	local pendingRoll, pendingOffset = nil, Vector3.new()
-
 	local FALLBACK_FIRE_INTERVAL = 0.35
 
 	local function step()
 		aimPart = nil
 		local char = lp.Character
-		if not isAlive(char) then lastStatus = "local character dead"; return end
+		if not Shared.IsAlive(char) then lastStatus = "local character dead"; return end
 		local gunState = GunSys.get()
 		local tool = gunState and gunState.equipped
-		-- stateValid = GunSys.get() memang mencerminkan game sungguhan (tool-nya cocok dengan yang
-		-- benar-benar ada di karakter). Kalau tidak, pakai deteksi + cara tembak cadangan.
 		local fallback = fallbackGunTool(char)
 		local stateValid = tool ~= nil and (fallback == nil or tool == fallback)
 		if not tool then tool = fallback end
@@ -189,7 +259,7 @@ local AutoShoot = (function()
 			if not VIM then lastStatus = "state GunSys kosong dan VirtualInputManager tidak ada"; return end
 			if os.clock() - lastFallbackFireAt < FALLBACK_FIRE_INTERVAL then lastStatus = "cooldown (jeda klik)"; return end
 		end
-		local byUser = participantsByUserId()
+		local byUser = Shared.GetParticipants()
 		if not byUser then lastStatus = "no match snapshot (not in a match)"; return end
 		local me = byUser[lp.UserId]
 		if not me then lastStatus = "local player not in match participants"; return end
@@ -207,8 +277,8 @@ local AutoShoot = (function()
 			local pt = byUser[p.UserId]
 			if p ~= lp and pt and pt.alive == true and pt.connected ~= false and pt.teamId ~= nil and pt.teamId ~= me.teamId then
 				local ec = p.Character
-				if isAlive(ec) then
-					local part, screen = findVisiblePart(cam, char, ec, range)
+				if Shared.IsAlive(ec) then
+					local part, screen = Shared.FindVisiblePart(cam, char, ec, range, CFG.AIM_PARTS, CFG.AIM_PART_WEIGHTS)
 					if part then
 						local d = (screen - center).Magnitude
 						if not bestDist or d < bestDist then
@@ -221,8 +291,6 @@ local AutoShoot = (function()
 
 		if not best then lastStatus = "no visible enemy"; pendingRoll = nil; return end
 
-		-- satu roll per rencana tembakan (bukan per frame), supaya kamera tidak gonta-ganti titik
-		-- incar sementara menunggu giliran tembak di mode shiftlock
 		if pendingRoll == nil then
 			pendingRoll = math.random(1, 100) <= CFG.HIT_CHANCE_PERCENT
 			if pendingRoll then
@@ -235,6 +303,17 @@ local AutoShoot = (function()
 		end
 		local aimWorldPos = best.part.Position + pendingOffset
 
+		local function fire(screenPos)
+			if stateValid then
+				Shared.CallAsInternal(GunSys.primary, screenPos)
+			else
+				lastFallbackFireAt = os.clock()
+				Shared.internalFire = true
+				clickAt(screenPos)
+				Shared.internalFire = false
+			end
+		end
+
 		if isInShiftlock() then
 			if CFG.SHIFTLOCK_CAMERA_AIM then
 				aimPart = best.part
@@ -246,10 +325,10 @@ local AutoShoot = (function()
 				lastStatus = "turning camera to aim point (shiftlock)"
 				return
 			end
-			if stateValid then GunSys.primary(center) else lastFallbackFireAt = os.clock(); clickAt(center) end
+			fire(center)
 		else
 			local v = cam:WorldToViewportPoint(aimWorldPos)
-			if stateValid then GunSys.primary(Vector2.new(v.X, v.Y)) else lastFallbackFireAt = os.clock(); clickAt(Vector2.new(v.X, v.Y)) end
+			fire(Vector2.new(v.X, v.Y))
 		end
 
 		fireCount += 1
@@ -291,9 +370,7 @@ local AutoShoot = (function()
 		pendingRoll = nil
 		lastStatus = "disabled"
 	end
-	function M.Toggle()
-		if enabled then M.Disable() else M.Enable() end
-	end
+	function M.Toggle() if enabled then M.Disable() else M.Enable() end end
 	function M.Status()
 		return { enabled = enabled, status = lastStatus, shots = fireCount, hits = hitShots, misses = missShots,
 			team = lastTeam, hitChance = CFG.HIT_CHANCE_PERCENT }
@@ -316,26 +393,37 @@ local AutoShoot = (function()
 	end
 	if CFG.START_ENABLED then M.Enable() else M.Disable() end
 	return M
-end)()
-genv.KvG_AutoShoot = AutoShoot
+end)() end)
+if AutoShoot then genv.KvG_AutoShoot = AutoShoot end
 
--- ============================= ENGINE: AUTOKNIFE (tebas saja, lempar dihapus) =============================
-local AutoKnife = (function()
+----------------------------------------------------------------------------------------
+-- ENGINE: AUTOKNIFE (FIX bug onScreen selalu nil + tambahan auto-equip pisau saat musuh deket)
+----------------------------------------------------------------------------------------
+-- CATATAN ASUMSI (belum diverifikasi di build sekarang): auto-equip di bawah pakai
+-- Humanoid:EquipTool(tool), API Roblox standar untuk Tool/Backpack. Game ini punya
+-- Systems.Gun/Systems.Knife dengan method get()/primary() sendiri, jadi ADA KEMUNGKINAN
+-- ganti senjata sebenarnya lewat remote/event custom, bukan lewat Backpack biasa, dan
+-- EquipTool() ini bisa saja tidak berefek atau malah di-reject server. Cara cek cepat:
+-- equip manual pisau sekali lewat tombol game aslinya, lalu di konsol cek
+-- `workspace:GetService("Players").LocalPlayer.Character.Humanoid.Changed` atau pasang
+-- breakpoint/log di remote yang terpanggil saat itu (lihat RS.Client.Systems.Knife di
+-- Explorer) untuk tahu nama remote-nya; kalau beda, auto-equip harus memanggil remote itu,
+-- bukan EquipTool.
+local AutoKnife = safeBuild("AutoKnife", function() return (function()
 	local CFG = {
 		START_ENABLED = true,
 		TOGGLE_KEY = Enum.KeyCode.J,
 		AIM_PARTS = { "UpperTorso", "Torso", "HumanoidRootPart", "Head" },
+		AIM_PART_WEIGHTS = { UpperTorso = 3, Torso = 3, HumanoidRootPart = 2, Head = 1 },
 		FALLBACK_MELEE_RANGE = 6,
 		FALLBACK_MELEE_WIDTH = 2.5,
+		AUTO_EQUIP = true,
+		AUTO_EQUIP_RANGE = 12, -- jarak musuh (studs) supaya pisau otomatis dikeluarkan dari backpack
 	}
 
 	local KnifeSys = req(RS.Client.Systems.Knife)
-	local WeaponRaycast = req(RS.Shared.Util.WeaponRaycast)
 	local WeaponCodec = req(RS.Shared.Util.WeaponCodec)
-	local MatchState = req(RS.Client.Systems.Matches.MatchState)
 	assert(KnifeSys and KnifeSys.get and KnifeSys.primary, "KvG: Systems.Knife tidak punya get/primary")
-	assert(WeaponRaycast and WeaponRaycast.cast and WeaponRaycast.parameters, "KvG: WeaponRaycast tidak ditemukan")
-	assert(MatchState and MatchState.get, "KvG: Systems.Matches.MatchState tidak ditemukan")
 
 	local defCache = setmetatable({}, { __mode = "k" })
 	local function weaponDef(tool)
@@ -354,49 +442,24 @@ local AutoKnife = (function()
 		return def
 	end
 
-	local function isAlive(char)
-		local hum = char and char:FindFirstChildOfClass("Humanoid")
-		return hum ~= nil and hum.Health > 0
+	local function isKnifeTool(tool)
+		local attr = tool:GetAttribute("CombatDefinition")
+		if typeof(attr) ~= "string" then return false end
+		local ok, decoded = pcall(WeaponCodec.decode, attr)
+		return ok and type(decoded) == "table" and decoded.kind == "Knife"
 	end
 
-	-- snapshot match: lewat require() kalau datanya hidup; kalau kosong/stale (beberapa executor
-	-- PC memberi salinan modul yang terputus dari game sungguhan), cari lewat getgc sebagai cadangan.
-	local function participantsByUserId()
-		local snap
-		local okReq, s = pcall(MatchState.get)
-		if okReq and type(s) == "table" and type(s.participants) == "table" then
-			for _, pt in pairs(s.participants) do
-				if type(pt) == "table" and pt.userId == lp.UserId then snap = s; break end
-			end
+	local function backpackKnife()
+		local backpack = lp:FindFirstChildOfClass("Backpack")
+		if not backpack then return nil end
+		for _, tool in ipairs(backpack:GetChildren()) do
+			if tool:IsA("Tool") and isKnifeTool(tool) then return tool end
 		end
-		if not snap and type(getgc) == "function" then
-			pcall(function()
-				for _, t in ipairs(getgc(true)) do
-					if type(t) == "table" then
-						local parts = rawget(t, "participants")
-						if type(parts) == "table" then
-							for _, pt in pairs(parts) do
-								if type(pt) == "table" and rawget(pt, "userId") == lp.UserId then snap = t; break end
-							end
-						end
-					end
-					if snap then break end
-				end
-			end)
-		end
-		if not snap then return nil end
-		local byUser = {}
-		for _, pt in pairs(snap.participants) do
-			if type(pt) == "table" and pt.userId ~= nil then byUser[pt.userId] = pt end
-		end
-		return byUser
+		return nil
 	end
 
 	local function clear(origin, part, enemyChar, myChar)
-		local dir = part.Position - origin
-		if dir.Magnitude < 0.01 then return false end
-		local hit = WeaponRaycast.cast(origin, dir + dir.Unit * 2, WeaponRaycast.parameters(myChar), true)
-		return hit ~= nil and hit.Instance:IsDescendantOf(enemyChar)
+		return Shared.ClearLine(origin, part.Position, enemyChar, myChar)
 	end
 
 	local function visiblePart(myChar, enemyChar, maxRange)
@@ -426,17 +489,29 @@ local AutoKnife = (function()
 		local tool = state and state.equipped
 		if not tool then
 			tool = char and char:FindFirstChildOfClass("Tool")
-			if tool then
-				local attr = tool:GetAttribute("CombatDefinition")
-				if typeof(attr) == "string" then
-					local ok, decoded = pcall(WeaponCodec.decode, attr)
-					if not (ok and type(decoded) == "table" and decoded.kind == "Knife") then tool = nil end
-				else
-					tool = nil
+			if tool and not isKnifeTool(tool) then tool = nil end
+		end
+		return tool
+	end
+
+	local function nearestEnemyDist(char, byUser, me)
+		local hrp = char:FindFirstChild("HumanoidRootPart")
+		if not hrp then return nil end
+		local best
+		for _, p in ipairs(Players:GetPlayers()) do
+			local pt = byUser[p.UserId]
+			if p ~= lp and pt and pt.alive == true and pt.connected ~= false and pt.teamId ~= nil and pt.teamId ~= me.teamId then
+				local ec = p.Character
+				if Shared.IsAlive(ec) then
+					local ehrp = ec:FindFirstChild("HumanoidRootPart")
+					if ehrp then
+						local d = (ehrp.Position - hrp.Position).Magnitude
+						if not best or d < best then best = d end
+					end
 				end
 			end
 		end
-		return tool
+		return best
 	end
 
 	local function findBest(char, byUser, me, maxRange)
@@ -447,7 +522,7 @@ local AutoKnife = (function()
 			local pt = byUser[p.UserId]
 			if p ~= lp and pt and pt.alive == true and pt.connected ~= false and pt.teamId ~= nil and pt.teamId ~= me.teamId then
 				local ec = p.Character
-				if isAlive(ec) then
+				if Shared.IsAlive(ec) then
 					local part = visiblePart(char, ec, maxRange)
 					if part then
 						local d = (part.Position - hrp.Position).Magnitude
@@ -460,19 +535,16 @@ local AutoKnife = (function()
 	end
 
 	local lastStatus = "idle"
-	local meleeCount = 0
+	local meleeCount, autoEquipCount = 0, 0
 	local lastTeam = nil
 
 	local function step()
 		local char = lp.Character
-		if not isAlive(char) then lastStatus = "local character dead"; return end
+		if not Shared.IsAlive(char) then lastStatus = "local character dead"; return end
 		local state = KnifeSys.get()
 		local tool = currentTool(state)
-		if not tool then lastStatus = "no knife equipped"; return end
-		if tool:GetAttribute("CanUse") ~= true then lastStatus = "knife not usable (CanUse false)"; return end
-		local def = weaponDef(tool)
 
-		local byUser = participantsByUserId()
+		local byUser = Shared.GetParticipants()
 		if not byUser then lastStatus = "no match snapshot (not in a match)"; return end
 		local me = byUser[lp.UserId]
 		if not me then lastStatus = "local player not in match participants"; return end
@@ -480,13 +552,38 @@ local AutoKnife = (function()
 		if me.teamId == nil then lastStatus = "own teamId missing in snapshot"; return end
 		lastTeam = tostring(me.teamId)
 
+		-- auto-equip: pisau keluar sendiri begitu musuh dalam jangkauan, baru lanjut logika tebas
+		if not tool and CFG.AUTO_EQUIP then
+			local dist = nearestEnemyDist(char, byUser, me)
+			if dist and dist <= CFG.AUTO_EQUIP_RANGE then
+				local knife = backpackKnife()
+				local hum = char:FindFirstChildOfClass("Humanoid")
+				if knife and hum then
+					local ok = pcall(function() hum:EquipTool(knife) end)
+					if ok then
+						autoEquipCount += 1
+						lastStatus = "auto-equip pisau (musuh " .. string.format("%.1f", dist) .. " studs)"
+					else
+						lastStatus = "auto-equip gagal (lihat catatan asumsi di source)"
+					end
+				end
+			else
+				lastStatus = "no knife equipped"
+			end
+			return
+		end
+		if not tool then lastStatus = "no knife equipped"; return end
+		if tool:GetAttribute("CanUse") ~= true then lastStatus = "knife not usable (CanUse false)"; return end
+		local def = weaponDef(tool)
+
 		local best, bestPart = findBest(char, byUser, me, def.meleeRange)
 		if not best then lastStatus = "no visible enemy in melee range"; return end
 
 		if inMeleeArc(char, bestPart.Position, def) then
 			local cam = workspace.CurrentCamera
-			local v, onScreen = cam and cam:WorldToViewportPoint(bestPart.Position)
-			KnifeSys.primary(onScreen and Vector2.new(v.X, v.Y) or nil)
+			local v, onScreen
+			if cam then v, onScreen = cam:WorldToViewportPoint(bestPart.Position) end -- FIX: dulu "cam and cam:WorldToViewportPoint(...)" memotong onScreen jadi nil terus
+			Shared.CallAsInternal(KnifeSys.primary, onScreen and Vector2.new(v.X, v.Y) or nil)
 			meleeCount += 1
 			lastStatus = "stabbed " .. best.Name
 		else
@@ -510,11 +607,9 @@ local AutoKnife = (function()
 		if conn then conn:Disconnect(); conn = nil end
 		lastStatus = "disabled"
 	end
-	function M.Toggle()
-		if enabled then M.Disable() else M.Enable() end
-	end
+	function M.Toggle() if enabled then M.Disable() else M.Enable() end end
 	function M.Status()
-		return { enabled = enabled, status = lastStatus, melee = meleeCount, team = lastTeam }
+		return { enabled = enabled, status = lastStatus, melee = meleeCount, autoEquip = autoEquipCount, team = lastTeam }
 	end
 	function M.Destroy()
 		M.Disable()
@@ -528,31 +623,31 @@ local AutoKnife = (function()
 	end
 	if CFG.START_ENABLED then M.Enable() else M.Disable() end
 	return M
-end)()
-genv.KvG_AutoKnife = AutoKnife
+end)() end)
+if AutoKnife then genv.KvG_AutoKnife = AutoKnife end
 
--- ============================= ENGINE: AIMBOT (redirect klik tembak manual) =============================
-local Aimbot = (function()
+----------------------------------------------------------------------------------------
+-- ENGINE: AIMBOT (redirect klik manual) - FIX: lewati klik yang berasal dari AutoShoot/AutoKnife
+-- (Shared.internalFire), FIX: varargs tidak lagi dibuang, FIX: restorefunction dipakai kalau ada,
+-- OP: default 100% kena + sampling titik lewat Shared.FindVisiblePart
+----------------------------------------------------------------------------------------
+local Aimbot = safeBuild("Aimbot", function() return (function()
 	local CFG = {
 		START_ENABLED = true,
 		TOGGLE_KEY = Enum.KeyCode.L,
 		AIM_PARTS = { "Head", "UpperTorso", "Torso", "HumanoidRootPart" },
 		AIM_PART_WEIGHTS = { Head = 1, UpperTorso = 3, Torso = 3, HumanoidRootPart = 2 },
 		FALLBACK_RANGE = 300,
-		HIT_CHANCE_PERCENT = 75,
-		MISS_OFFSET_STUDS = 3,
+		HIT_CHANCE_PERCENT = 100, -- OP: default full kena
+		MISS_OFFSET_STUDS = 1.5,
 	}
 
 	local hookOk = type(hookfunction) == "function" and type(newcclosure) == "function"
 
 	local GunSys = req(RS.Client.Systems.Gun)
-	local WeaponRaycast = req(RS.Shared.Util.WeaponRaycast)
 	local WeaponCodec = req(RS.Shared.Util.WeaponCodec)
 	local ShiftlockStates = req(RS.Client.Systems.Shiftlock.ShiftlockStates)
-	local MatchState = req(RS.Client.Systems.Matches.MatchState)
 	assert(GunSys and GunSys.get and GunSys.primary, "KvG: Systems.Gun tidak punya get/primary")
-	assert(WeaponRaycast and WeaponRaycast.cast and WeaponRaycast.parameters, "KvG: WeaponRaycast tidak ditemukan")
-	assert(MatchState and MatchState.get, "KvG: Systems.Matches.MatchState tidak ditemukan")
 
 	local rangeCache = setmetatable({}, { __mode = "k" })
 	local function weaponRange(tool)
@@ -576,91 +671,15 @@ local Aimbot = (function()
 		return ok and v == true
 	end
 
-	local function isAlive(char)
-		local hum = char and char:FindFirstChildOfClass("Humanoid")
-		return hum ~= nil and hum.Health > 0
-	end
-
-	-- snapshot match: lewat require() kalau datanya hidup; kalau kosong/stale (beberapa executor
-	-- PC memberi salinan modul yang terputus dari game sungguhan), cari lewat getgc sebagai cadangan.
-	local function participantsByUserId()
-		local snap
-		local okReq, s = pcall(MatchState.get)
-		if okReq and type(s) == "table" and type(s.participants) == "table" then
-			for _, pt in pairs(s.participants) do
-				if type(pt) == "table" and pt.userId == lp.UserId then snap = s; break end
-			end
-		end
-		if not snap and type(getgc) == "function" then
-			pcall(function()
-				for _, t in ipairs(getgc(true)) do
-					if type(t) == "table" then
-						local parts = rawget(t, "participants")
-						if type(parts) == "table" then
-							for _, pt in pairs(parts) do
-								if type(pt) == "table" and rawget(pt, "userId") == lp.UserId then snap = t; break end
-							end
-						end
-					end
-					if snap then break end
-				end
-			end)
-		end
-		if not snap then return nil end
-		local byUser = {}
-		for _, pt in pairs(snap.participants) do
-			if type(pt) == "table" and pt.userId ~= nil then byUser[pt.userId] = pt end
-		end
-		return byUser
-	end
-
-	local function clear(origin, part, enemyChar, myChar)
-		local dir = part.Position - origin
-		if dir.Magnitude < 0.01 then return false end
-		local hit = WeaponRaycast.cast(origin, dir + dir.Unit * 2, WeaponRaycast.parameters(myChar), true)
-		return hit ~= nil and hit.Instance:IsDescendantOf(enemyChar)
-	end
-
-	local function findVisiblePart(cam, myChar, enemyChar, range)
-		local camPos = cam.CFrame.Position
-		local pivot = myChar:GetPivot().Position
-		local candidates, totalWeight = {}, 0
-		for _, name in ipairs(CFG.AIM_PARTS) do
-			local part = enemyChar:FindFirstChild(name)
-			if part and part:IsA("BasePart") then
-				local v, onScreen = cam:WorldToViewportPoint(part.Position)
-				if onScreen
-					and (part.Position - pivot).Magnitude <= range
-					and clear(camPos, part, enemyChar, myChar)
-					and clear(pivot, part, enemyChar, myChar) then
-					local w = CFG.AIM_PART_WEIGHTS[name] or 1
-					if w > 0 then
-						totalWeight += w
-						table.insert(candidates, { part = part, screen = Vector2.new(v.X, v.Y), weight = w })
-					end
-				end
-			end
-		end
-		if #candidates == 0 or totalWeight <= 0 then return nil end
-		local r = math.random() * totalWeight
-		for _, c in ipairs(candidates) do
-			r -= c.weight
-			if r <= 0 then return c.part, c.screen end
-		end
-		local last = candidates[#candidates]
-		return last.part, last.screen
-	end
-
 	local lastStatus = "idle (belum pernah klik manual)"
 	local hitShots, missShots = 0, 0
 
-	-- dipanggil DARI DALAM hook, pada saat pemain benar-benar menembak manual (klik asli diproses game)
 	local function computeRedirect(originalScreenPos)
 		local gunState = GunSys.get()
 		local tool = gunState and gunState.equipped
 		local char = lp.Character
-		if not (tool and isAlive(char)) then return originalScreenPos end
-		local byUser = participantsByUserId()
+		if not (tool and Shared.IsAlive(char)) then return originalScreenPos end
+		local byUser = Shared.GetParticipants()
 		if not byUser then return originalScreenPos end
 		local me = byUser[lp.UserId]
 		if not (me and me.alive == true and me.teamId ~= nil) then return originalScreenPos end
@@ -674,8 +693,8 @@ local Aimbot = (function()
 			local pt = byUser[p.UserId]
 			if p ~= lp and pt and pt.alive == true and pt.connected ~= false and pt.teamId ~= nil and pt.teamId ~= me.teamId then
 				local ec = p.Character
-				if isAlive(ec) then
-					local part, screen = findVisiblePart(cam, char, ec, range)
+				if Shared.IsAlive(ec) then
+					local part, screen = Shared.FindVisiblePart(cam, char, ec, range, CFG.AIM_PARTS, CFG.AIM_PART_WEIGHTS)
 					if part then
 						local d = (screen - center).Magnitude
 						if not bestDist or d < bestDist then best, bestPart, bestDist = p, part, d end
@@ -700,8 +719,6 @@ local Aimbot = (function()
 			or ("klik manual, sengaja meleset dekat " .. best.Name)
 
 		if isInShiftlock() then
-			-- game memaksa arah tembak lewat tengah layar saat shiftlock; satu-satunya cara mengarahkan
-			-- tembakan manual adalah memutar kamera TEPAT SEBELUM tembakan asli diproses (snap instan).
 			cam.CFrame = CFrame.lookAt(cam.CFrame.Position, aimWorldPos)
 			return center
 		end
@@ -716,18 +733,27 @@ local Aimbot = (function()
 
 	local function installHook()
 		if hooked then return end
-		originalFn = hookfunction(GunSys.primary, newcclosure(function(screenPos)
+		originalFn = hookfunction(GunSys.primary, newcclosure(function(screenPos, ...)
+			-- FIX: kalau tembakan ini datang dari AutoShoot/AutoKnife sendiri, jangan hitung ulang
+			-- target/dice roll di sini juga -- itu yang bikin v2 "bentrok" dan kelihatan aneh.
+			if Shared.internalFire then
+				return originalFn(screenPos, ...)
+			end
 			local ok, result = pcall(computeRedirect, screenPos)
 			local redirected = ok and result or screenPos
 			if not ok then lastStatus = "error saat redirect: " .. tostring(result) end
-			return originalFn(redirected)
+			return originalFn(redirected, ...) -- FIX: dulu "..." dibuang, argumen tambahan (kalau ada) hilang
 		end))
 		hooked = true
 	end
 
 	local function removeHook()
 		if not hooked then return end
-		pcall(hookfunction, GunSys.primary, originalFn)
+		if type(restorefunction) == "function" then
+			pcall(restorefunction, GunSys.primary) -- FIX: lebih andal daripada hookfunction balik, kalau tersedia
+		else
+			pcall(hookfunction, GunSys.primary, originalFn)
+		end
 		hooked, originalFn = false, nil
 	end
 
@@ -746,9 +772,7 @@ local Aimbot = (function()
 		enabled = false
 		removeHook()
 	end
-	function M.Toggle()
-		if enabled then M.Disable() else M.Enable() end
-	end
+	function M.Toggle() if enabled then M.Disable() else M.Enable() end end
 	function M.Status()
 		return { enabled = enabled, status = lastStatus, hits = hitShots, misses = missShots, hitChance = CFG.HIT_CHANCE_PERCENT }
 	end
@@ -770,10 +794,13 @@ local Aimbot = (function()
 	end
 	if CFG.START_ENABLED then M.Enable() else M.Disable() end
 	return M
-end)()
-genv.KvG_Aimbot = Aimbot
+end)() end)
+if Aimbot then genv.KvG_Aimbot = Aimbot end
 
--- ============================= MENU UI =============================
+----------------------------------------------------------------------------------------
+-- MENU UI (sama seperti v2, tapi: FIX dragConn sekarang diputus di Destroy, dan tiap
+-- halaman cuma dibuat kalau engine-nya berhasil dibangun -- FIX init setengah jalan)
+----------------------------------------------------------------------------------------
 local okParent, parent = pcall(function() return gethui and gethui() end)
 if not (okParent and parent) then parent = lp:WaitForChild("PlayerGui") end
 
@@ -828,7 +855,6 @@ local tabShoot = makeTabButton("AutoShoot", 0)
 local tabKnife = makeTabButton("AutoKnife", 1 / 3)
 local tabAimbot = makeTabButton("Aimbot", 2 / 3)
 
--- baris +/- untuk atur persentase kena (0-100)
 local function makeHitChanceRow(parentFrame, yPos, engine)
 	local row = Instance.new("Frame")
 	row.Size = UDim2.new(1, 0, 0, 28)
@@ -897,10 +923,9 @@ local function makePage(engine, withHitChance)
 	Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 6)
 	toggleBtn.Activated:Connect(engine.Toggle)
 
-	local hitChanceLabel
 	local statusY = 38
 	if withHitChance then
-		hitChanceLabel = makeHitChanceRow(page, 38, engine)
+		makeHitChanceRow(page, 38, engine)
 		statusY = 70
 	end
 
@@ -919,26 +944,30 @@ local function makePage(engine, withHitChance)
 	return page, toggleBtn, status
 end
 
-local shootPage, shootBtn, shootStatus = makePage(AutoShoot, true)
-local knifePage, knifeBtn, knifeStatus = makePage(AutoKnife, false)
-local aimbotPage, aimbotBtn, aimbotStatus = makePage(Aimbot, true)
-knifePage.Visible = false
-aimbotPage.Visible = false
+local shootPage, shootBtn, shootStatus
+if AutoShoot then shootPage, shootBtn, shootStatus = makePage(AutoShoot, true) else tabShoot.Visible = false end
+local knifePage, knifeBtn, knifeStatus
+if AutoKnife then knifePage, knifeBtn, knifeStatus = makePage(AutoKnife, false) else tabKnife.Visible = false end
+local aimbotPage, aimbotBtn, aimbotStatus
+if Aimbot then aimbotPage, aimbotBtn, aimbotStatus = makePage(Aimbot, true) else tabAimbot.Visible = false end
+if knifePage then knifePage.Visible = false end
+if aimbotPage then aimbotPage.Visible = false end
 
 local function setTab(active)
-	shootPage.Visible = active == "shoot"
-	knifePage.Visible = active == "knife"
-	aimbotPage.Visible = active == "aimbot"
+	if shootPage then shootPage.Visible = active == "shoot" end
+	if knifePage then knifePage.Visible = active == "knife" end
+	if aimbotPage then aimbotPage.Visible = active == "aimbot" end
 	tabShoot.BackgroundColor3 = active == "shoot" and Color3.fromRGB(70, 130, 180) or Color3.fromRGB(45, 45, 52)
 	tabKnife.BackgroundColor3 = active == "knife" and Color3.fromRGB(70, 130, 180) or Color3.fromRGB(45, 45, 52)
 	tabAimbot.BackgroundColor3 = active == "aimbot" and Color3.fromRGB(70, 130, 180) or Color3.fromRGB(45, 45, 52)
 end
-tabShoot.Activated:Connect(function() setTab("shoot") end)
-tabKnife.Activated:Connect(function() setTab("knife") end)
-tabAimbot.Activated:Connect(function() setTab("aimbot") end)
-setTab("shoot")
+tabShoot.Activated:Connect(function() if shootPage then setTab("shoot") end end)
+tabKnife.Activated:Connect(function() if knifePage then setTab("knife") end end)
+tabAimbot.Activated:Connect(function() if aimbotPage then setTab("aimbot") end end)
+setTab(AutoShoot and "shoot" or (AutoKnife and "knife") or "aimbot")
 
--- tombol KvG bisa diseret; kalau tidak bergeser (cuma tap/klik), panel ditoggle
+-- drag pill: FIX dragChangedConn sekarang disimpan dan diputus di Destroy (dulu bocor)
+local dragChangedConn, dragInputChangedConn
 do
 	local dragging = false
 	local dragInput, dragStart, startPos
@@ -956,17 +985,16 @@ do
 			dragStart = input.Position
 			startPos = pill.Position
 			dragInput = input
-			input.Changed:Connect(function()
+			if dragChangedConn then dragChangedConn:Disconnect() end
+			dragChangedConn = input.Changed:Connect(function()
 				if input.UserInputState == Enum.UserInputState.End then
 					dragging = false
-					if not moved then
-						panel.Visible = not panel.Visible
-					end
+					if not moved then panel.Visible = not panel.Visible end
 				end
 			end)
 		end
 	end)
-	UserInputService.InputChanged:Connect(function(input)
+	dragInputChangedConn = UserInputService.InputChanged:Connect(function(input)
 		if dragging and input == dragInput and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
 			update(input)
 		end
@@ -975,32 +1003,42 @@ end
 
 local hbConn
 hbConn = RunService.Heartbeat:Connect(function()
-	local ss = AutoShoot.Status()
-	shootBtn.Text = ("AutoShoot [K]: %s"):format(ss.enabled and "ON" or "OFF")
-	shootBtn.BackgroundColor3 = ss.enabled and Color3.fromRGB(40, 160, 80) or Color3.fromRGB(160, 50, 50)
-	shootStatus.Text = ("status: %s\nshots: %d (kena %d / meleset %d)\nteam: %s")
-		:format(tostring(ss.status), ss.shots or 0, ss.hits or 0, ss.misses or 0, tostring(ss.team))
+	if AutoShoot and shootBtn then
+		local ss = AutoShoot.Status()
+		shootBtn.Text = ("AutoShoot [K]: %s"):format(ss.enabled and "ON" or "OFF")
+		shootBtn.BackgroundColor3 = ss.enabled and Color3.fromRGB(40, 160, 80) or Color3.fromRGB(160, 50, 50)
+		shootStatus.Text = ("status: %s\nshots: %d (kena %d / meleset %d)\nteam: %s")
+			:format(tostring(ss.status), ss.shots or 0, ss.hits or 0, ss.misses or 0, tostring(ss.team))
+	end
 
-	local ks = AutoKnife.Status()
-	knifeBtn.Text = ("AutoKnife [J]: %s"):format(ks.enabled and "ON" or "OFF")
-	knifeBtn.BackgroundColor3 = ks.enabled and Color3.fromRGB(40, 160, 80) or Color3.fromRGB(160, 50, 50)
-	knifeStatus.Text = ("status: %s\ntebasan: %d\nteam: %s"):format(tostring(ks.status), ks.melee or 0, tostring(ks.team))
+	if AutoKnife and knifeBtn then
+		local ks = AutoKnife.Status()
+		knifeBtn.Text = ("AutoKnife [J]: %s"):format(ks.enabled and "ON" or "OFF")
+		knifeBtn.BackgroundColor3 = ks.enabled and Color3.fromRGB(40, 160, 80) or Color3.fromRGB(160, 50, 50)
+		knifeStatus.Text = ("status: %s\ntebasan: %d | auto-equip: %d\nteam: %s")
+			:format(tostring(ks.status), ks.melee or 0, ks.autoEquip or 0, tostring(ks.team))
+	end
 
-	local as = Aimbot.Status()
-	aimbotBtn.Text = ("Aimbot [L]: %s"):format(as.enabled and "ON" or "OFF")
-	aimbotBtn.BackgroundColor3 = as.enabled and Color3.fromRGB(40, 160, 80) or Color3.fromRGB(160, 50, 50)
-	aimbotStatus.Text = ("status: %s\nredirect: %d (kena %d / meleset %d)")
-		:format(tostring(as.status), (as.hits or 0) + (as.misses or 0), as.hits or 0, as.misses or 0)
+	if Aimbot and aimbotBtn then
+		local as = Aimbot.Status()
+		aimbotBtn.Text = ("Aimbot [L]: %s"):format(as.enabled and "ON" or "OFF")
+		aimbotBtn.BackgroundColor3 = as.enabled and Color3.fromRGB(40, 160, 80) or Color3.fromRGB(160, 50, 50)
+		aimbotStatus.Text = ("status: %s\nredirect: %d (kena %d / meleset %d)")
+			:format(tostring(as.status), (as.hits or 0) + (as.misses or 0), as.hits or 0, as.misses or 0)
+	end
 end)
 
 local MenuM = {}
 function MenuM.Destroy()
 	if hbConn then hbConn:Disconnect(); hbConn = nil end
-	pcall(AutoShoot.Destroy)
-	pcall(AutoKnife.Destroy)
-	pcall(Aimbot.Destroy)
+	if dragChangedConn then dragChangedConn:Disconnect(); dragChangedConn = nil end
+	if dragInputChangedConn then dragInputChangedConn:Disconnect(); dragInputChangedConn = nil end
+	if AutoShoot then pcall(AutoShoot.Destroy) end
+	if AutoKnife then pcall(AutoKnife.Destroy) end
+	if Aimbot then pcall(Aimbot.Destroy) end
 	if gui then gui:Destroy(); gui = nil end
 	if genv.KvG_Menu == MenuM then genv.KvG_Menu = nil end
+	genv.KvG_Shared = nil
 end
 genv.KvG_Menu = MenuM
 return MenuM
