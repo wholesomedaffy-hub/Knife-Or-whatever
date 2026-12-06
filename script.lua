@@ -1,3 +1,28 @@
+-- KvG Menu v5
+-- Perubahan dari v4 (lihat komentar "LAGFIX" di tiap bagian):
+--   LAGFIX (akar masalah lobby lag + menu kerasa lambat kebuka): Shared.GetParticipants() dulu
+--           jatuh ke scanGC() -- scan SELURUH heap Lua (getgc(true)) -- setiap kali MatchState.get()
+--           valid tapi kosong (persis kondisi di lobby: belum ada match, participants memang kosong).
+--           Karena AutoKnife manggil GetParticipants() TIAP FRAME tanpa syarat (buat auto-equip),
+--           di lobby ini jadi scan getgc(true) penuh tiap ~1 detik TERUS MENERUS selama menu aktif --
+--           itu yang bikin lobby lag dan kenapa klik tombol kerasa delay (thread utama ke-blok
+--           scanGC). Fix: kalau require() MatchState masih hidup dan balikin tabel participants yang
+--           valid (walau kosong), itu DIPERCAYA sebagai "memang belum ada match" -- tidak usah
+--           scanGC sama sekali. scanGC cuma dipanggil kalau require()-nya sendiri yang rusak/stale
+--           (sesuai niat aslinya di v1), dan sekarang pakai backoff (1s -> 2s -> 4s -> cap 8s) biar
+--           tidak nge-spam getgc(true) kalau kasus itu beneran kejadian.
+--   LAGFIX (akar masalah duel lag): AIM_PARTS sekarang 16 part (v4, buat tangan+kaki), dan tiap part
+--           butuh 2 raycast (ClearLine dari kamera + dari pivot) = sampai 32 raycast per musuh per
+--           frame, dikali jumlah musuh, dikali 60 frame/detik kalau dijalanin tiap Heartbeat -- berat
+--           banget pas duel rame. Fix: loop pencarian musuh (FindVisiblePart) di AutoShoot dan
+--           AutoKnife sekarang di-throttle ke SCAN_HZ (default 20x/detik) terpisah dari Heartbeat,
+--           pakai os.clock(). Target yang dipilih di-cache di antara dua scan, tapi posisi part-nya
+--           tetap dibaca LIVE tiap tembak/tebas (part.Position dibaca ulang, bukan ikut di-cache),
+--           jadi akurasi tembak tidak berkurang, cuma FREKUENSI nyari ulang "siapa musuh terdekat
+--           yang kelihatan" yang diturunkan -- selisih maksimal 50ms, tidak kerasa di gameplay.
+--           Aimbot punyaku TIDAK ikut ditaruh throttle ini karena cuma jalan sekali per klik beneran
+--           (bukan tiap frame), jadi bukan sumber lag per-frame.
+
 -- KvG Menu v4
 -- Perubahan dari v3 (lihat komentar "FIX"/"REVERT"/"OP" di tiap bagian):
 --   REVERT: visibility check AutoShoot/Aimbot balik ke v2 (satu titik Position, garis bersih dari
@@ -81,7 +106,10 @@ Shared.BODY_PART_WEIGHTS = {
 
 do
 	local cachedByUser, cachedAt = nil, -math.huge
-	local GC_RESCAN_INTERVAL = 1.0 -- getgc(true) di-throttle max 1x/detik kalau MatchState.get() kosong
+	local GC_RESCAN_BASE = 1.0   -- interval awal scanGC kalau require() MatchState beneran rusak/stale
+	local GC_RESCAN_MAX = 8.0    -- LAGFIX: backoff naik tiap scan kosong berturut-turut, dicap di sini
+	local gcInterval = GC_RESCAN_BASE
+	local gcEmptyStreak = 0
 
 	local function scanGC()
 		if type(getgc) ~= "function" then return nil end
@@ -103,22 +131,45 @@ do
 	end
 
 	-- Mengembalikan { [userId] = participantTable }, atau nil kalau tidak ada info match sama sekali.
+	--
+	-- LAGFIX: dulu, begitu loop di bawah tidak menemukan userId kita di dalam 's.participants' --
+	-- yang SAH terjadi di lobby/intermission karena memang belum ada match -- kode jatuh ke scanGC(),
+	-- yaitu getgc(true) scan SELURUH heap Lua, diulang tiap ~1 detik selama di lobby TANPA BATAS
+	-- WAKTU (karena tetap tidak ketemu, cache tetap nil, jadi tetap dicoba lagi tiap interval). Itu
+	-- sumber utama lobby lag + menu kerasa delay (thread utama ke-blok scan berat itu).
+	--
+	-- Sekarang: kalau require() MatchState masih HIDUP dan balikin struktur yang valid (s adalah
+	-- tabel, s.participants adalah tabel -- walau isinya kosong atau tidak memuat kita), itu
+	-- DIPERCAYA sebagai jawaban sah "memang belum ada match" dan TIDAK memicu scanGC sama sekali.
+	-- scanGC() cuma jadi fallback untuk skenario yang benar-benar dimaksud semula: require() ERROR
+	-- atau balikin sesuatu yang bukan struktur match sama sekali (modul stale/disconnected di
+	-- sebagian executor PC, sesuai catatan v1 asli).
 	function Shared.GetParticipants()
 		local okReq, s = pcall(Shared.MatchState.get)
-		if okReq and type(s) == "table" and type(s.participants) == "table" then
+		local structurallyValid = okReq and type(s) == "table" and type(s.participants) == "table"
+
+		if structurallyValid then
+			local byUser, foundSelf = {}, false
 			for _, pt in pairs(s.participants) do
-				if type(pt) == "table" and pt.userId == lp.UserId then
-					local byUser = {}
-					for _, p2 in pairs(s.participants) do
-						if type(p2) == "table" and p2.userId ~= nil then byUser[p2.userId] = p2 end
-					end
-					cachedByUser, cachedAt = byUser, os.clock()
-					return byUser
+				if type(pt) == "table" and pt.userId ~= nil then
+					byUser[pt.userId] = pt
+					if pt.userId == lp.UserId then foundSelf = true end
 				end
 			end
+			-- require() terbukti hidup & valid -> reset backoff, tidak perlu scanGC apapun hasilnya.
+			gcInterval, gcEmptyStreak = GC_RESCAN_BASE, 0
+			if foundSelf then
+				cachedByUser, cachedAt = byUser, os.clock()
+				return byUser
+			else
+				cachedByUser, cachedAt = nil, os.clock()
+				return nil -- sah: memang belum/tidak sedang dalam match, bukan tanda modul rusak
+			end
 		end
+
+		-- Hanya sampai sini kalau require() MatchState beneran error atau balikin struktur asing.
 		local now = os.clock()
-		if not cachedByUser or (now - cachedAt) >= GC_RESCAN_INTERVAL then
+		if not cachedByUser or (now - cachedAt) >= gcInterval then
 			local snap = scanGC()
 			cachedAt = now
 			if snap then
@@ -127,8 +178,11 @@ do
 					if type(pt) == "table" and pt.userId ~= nil then byUser[pt.userId] = pt end
 				end
 				cachedByUser = byUser
+				gcInterval, gcEmptyStreak = GC_RESCAN_BASE, 0
 			else
 				cachedByUser = nil
+				gcEmptyStreak += 1
+				gcInterval = math.min(GC_RESCAN_MAX, GC_RESCAN_BASE * (2 ^ gcEmptyStreak))
 			end
 		end
 		return cachedByUser
@@ -267,6 +321,15 @@ local AutoShoot = safeBuild("AutoShoot", function() return (function()
 	local pendingRoll, pendingOffset = nil, Vector3.new()
 	local FALLBACK_FIRE_INTERVAL = 0.35
 
+	-- LAGFIX: 16 part x 2 raycast/part x jumlah musuh, kalau dijalanin tiap Heartbeat (60Hz), berat
+	-- banget pas duel rame. Scan musuh di-throttle ke SCAN_HZ, target yang KETEMU di-cache di antara
+	-- dua scan, tapi posisinya (best.part.Position) tetap dibaca live tiap tembak -- akurasi tetap,
+	-- cuma frekuensi "cari ulang siapa yang paling kelihatan" yang diturunkan.
+	local SCAN_HZ = 20
+	local SCAN_INTERVAL = 1 / SCAN_HZ
+	local lastScanAt = -math.huge
+	local cachedBest, cachedBestDist = nil, nil
+
 	local function step()
 		aimPart = nil
 		local char = lp.Character
@@ -298,22 +361,35 @@ local AutoShoot = safeBuild("AutoShoot", function() return (function()
 
 		local range = weaponRange(tool)
 		local center = cam.ViewportSize / 2
-		local best, bestDist
 
-		for _, p in ipairs(Players:GetPlayers()) do
-			local pt = byUser[p.UserId]
-			if p ~= lp and pt and pt.alive == true and pt.connected ~= false and pt.teamId ~= nil and pt.teamId ~= me.teamId then
-				local ec = p.Character
-				if Shared.IsAlive(ec) then
-					local part, screen = Shared.FindVisiblePart(cam, char, ec, range, CFG.AIM_PARTS, CFG.AIM_PART_WEIGHTS)
-					if part then
-						local d = (screen - center).Magnitude
-						if not bestDist or d < bestDist then
-							best, bestDist = { player = p, char = ec, part = part, screen = screen }, d
+		-- LAGFIX: loop raycast berat ini sekarang maksimal SCAN_HZ x/detik, bukan tiap Heartbeat.
+		local now0 = os.clock()
+		if now0 - lastScanAt >= SCAN_INTERVAL then
+			lastScanAt = now0
+			cachedBest, cachedBestDist = nil, nil
+			for _, p in ipairs(Players:GetPlayers()) do
+				local pt = byUser[p.UserId]
+				if p ~= lp and pt and pt.alive == true and pt.connected ~= false and pt.teamId ~= nil and pt.teamId ~= me.teamId then
+					local ec = p.Character
+					if Shared.IsAlive(ec) then
+						local part, screen = Shared.FindVisiblePart(cam, char, ec, range, CFG.AIM_PARTS, CFG.AIM_PART_WEIGHTS)
+						if part then
+							local d = (screen - center).Magnitude
+							if not cachedBestDist or d < cachedBestDist then
+								cachedBest, cachedBestDist = { player = p, char = ec, part = part, screen = screen }, d
+							end
 						end
 					end
 				end
 			end
+		end
+		local best, bestDist = cachedBest, cachedBestDist
+		-- LAGFIX safety: sama seperti AutoKnife, kalau target hasil cache sudah hilang part-nya
+		-- (mati/respawn di antara dua scan), jangan pakai, paksa scan ulang detik ini juga.
+		if best and not best.part.Parent then
+			best, bestDist = nil, nil
+			cachedBest, cachedBestDist = nil, nil
+			lastScanAt = -math.huge
 		end
 
 		if not best then lastStatus = "no visible enemy"; pendingRoll = nil; return end
@@ -552,6 +628,13 @@ local AutoKnife = safeBuild("AutoKnife", function() return (function()
 	local meleeCount, autoEquipCount = 0, 0
 	local lastTeam = nil
 
+	-- LAGFIX: findBest() raycast lewat Shared.FindVisiblePart (16 part x 2 raycast/musuh dalam
+	-- melee range) juga di-throttle, konsisten dengan AutoShoot.
+	local SCAN_HZ = 20
+	local SCAN_INTERVAL = 1 / SCAN_HZ
+	local lastScanAt = -math.huge
+	local cachedBest, cachedBestPart = nil, nil
+
 	local function step()
 		local char = lp.Character
 		if not Shared.IsAlive(char) then lastStatus = "local character dead"; return end
@@ -589,7 +672,19 @@ local AutoKnife = safeBuild("AutoKnife", function() return (function()
 		if tool:GetAttribute("CanUse") ~= true then lastStatus = "knife not usable (CanUse false)"; return end
 		local def = weaponDef(tool)
 
-		local best, bestPart = findBest(char, byUser, me, def.meleeRange)
+		local now0 = os.clock()
+		if now0 - lastScanAt >= SCAN_INTERVAL then
+			lastScanAt = now0
+			cachedBest, cachedBestPart = findBest(char, byUser, me, def.meleeRange)
+		end
+		local best, bestPart = cachedBest, cachedBestPart
+		-- LAGFIX safety: target hasil cache bisa saja mati/part-nya hilang di antara dua scan (interval
+		-- maks 50ms). Kalau begitu, jangan pakai, paksa scan ulang detik ini juga.
+		if bestPart and not bestPart.Parent then
+			best, bestPart = nil, nil
+			cachedBest, cachedBestPart = nil, nil
+			lastScanAt = -math.huge
+		end
 		if not best then lastStatus = "no visible enemy in melee range"; return end
 
 		if inMeleeArc(char, bestPart.Position, def) then
