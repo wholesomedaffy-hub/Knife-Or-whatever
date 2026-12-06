@@ -1,4 +1,4 @@
--- KvG Menu v6
+-- KvG Menu v7
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -420,12 +420,13 @@ local AutoKnife = safeBuild("AutoKnife", function() return (function()
 		FALLBACK_MELEE_WIDTH = 2.5,
 		AUTO_EQUIP = true,
 		AUTO_EQUIP_RANGE = 12,
-		-- jangkauan tebas asli (dibaca dari CombatDefinition pisau, confirmed: range=6, width=2.5)
-		-- ditambah padding ini. Padding cuma menambah SELANG KLIEN kita nganggep musuh "dalam
-		-- jangkauan" -- kalau server juga validasi jarak sendiri, ayunan dari luar range asli bisa
-		-- tetap gak kehitung kena di server meski client bilang "stabbed".
-		RANGE_PADDING = 1.5,
-		WIDTH_PADDING = 0.5,
+		-- Dibuktikan via decompile Shared.Net.Knife / Classes.Knife: client cuma kirim
+		-- {action, sequence, aimPoint} ke server, TANPA cek jarak/arc di client sama sekali.
+		-- Server yang nentuin sah/nggaknya tebasan dari posisi asli. Padding di bawah ini
+		-- HANYA ngatur kapan KITA mau nyoba nebas (biar gak spam tebas ke musuh yang jelas2
+		-- kejauhan) -- ini BUKAN cara bikin jangkauan tebas beneran lebih jauh, karena itu di
+		-- luar kendali client.
+		TRY_DISTANCE_PADDING = 1.0,
 	}
 
 	local KnifeSys = Shared.KnifeSys
@@ -473,10 +474,10 @@ local AutoKnife = safeBuild("AutoKnife", function() return (function()
 	local function inMeleeArc(myChar, targetPos, def)
 		local hrp = myChar:FindFirstChild("HumanoidRootPart")
 		if not (hrp and hrp:IsA("BasePart")) then return false end
-		if (hrp.Position - targetPos).Magnitude > def.meleeRange + CFG.RANGE_PADDING then return false end
+		if (hrp.Position - targetPos).Magnitude > def.meleeRange + CFG.TRY_DISTANCE_PADDING then return false end
 		local local_ = hrp.CFrame:PointToObjectSpace(targetPos)
 		if local_.Z > 1 then return false end
-		return math.abs(local_.X) <= def.meleeWidth + 0.5 + CFG.WIDTH_PADDING
+		return math.abs(local_.X) <= def.meleeWidth + 0.5 + CFG.TRY_DISTANCE_PADDING / 3
 	end
 
 	local function currentTool(state)
@@ -578,7 +579,7 @@ local AutoKnife = safeBuild("AutoKnife", function() return (function()
 		local now0 = os.clock()
 		if now0 - lastScanAt >= SCAN_INTERVAL then
 			lastScanAt = now0
-			cachedBest, cachedBestPart = findBest(char, byUser, me, def.meleeRange + CFG.RANGE_PADDING)
+			cachedBest, cachedBestPart = findBest(char, byUser, me, def.meleeRange + CFG.TRY_DISTANCE_PADDING)
 		end
 		local best, bestPart = cachedBest, cachedBestPart
 		if bestPart and not bestPart.Parent then
@@ -589,12 +590,19 @@ local AutoKnife = safeBuild("AutoKnife", function() return (function()
 		if not best then lastStatus = "no visible enemy in melee range"; return end
 
 		if inMeleeArc(char, bestPart.Position, def) then
+			-- PENTING: screenPos yang dikirim ke KnifeSys.primary dipakai server buat raycast
+			-- arah tebasan (lihat WeaponAim.point). Kalau kita kirim nil, game fallback ke posisi
+			-- MOUSE ASLI (bukan ke musuh) -- makanya tebasan sering "meleset padahal keliatan kena".
+			-- Jadi screenPos WAJIB selalu valid, dihitung ulang persis sebelum nembak (bukan dari cache).
 			local cam = workspace.CurrentCamera
-			local v, onScreen
-			if cam then v, onScreen = cam:WorldToViewportPoint(bestPart.Position) end
-			Shared.CallAsInternal(KnifeSys.primary, onScreen and Vector2.new(v.X, v.Y) or nil)
-			meleeCount += 1
-			lastStatus = "stabbed " .. best.Name
+			if cam then
+				local v = cam:WorldToViewportPoint(bestPart.Position)
+				Shared.CallAsInternal(KnifeSys.primary, Vector2.new(v.X, v.Y))
+				meleeCount += 1
+				lastStatus = "stabbed " .. best.Name
+			else
+				lastStatus = "no camera, tebasan dilewati"
+			end
 		else
 			lastStatus = "enemy visible but outside stab arc"
 		end
@@ -619,13 +627,12 @@ local AutoKnife = safeBuild("AutoKnife", function() return (function()
 	function M.Toggle() if enabled then M.Disable() else M.Enable() end end
 	function M.Status()
 		return { enabled = enabled, status = lastStatus, melee = meleeCount, autoEquip = autoEquipCount, team = lastTeam,
-			rangePadding = CFG.RANGE_PADDING }
+			tryDistance = CFG.TRY_DISTANCE_PADDING }
 	end
-	function M.GetRangePadding() return CFG.RANGE_PADDING end
-	function M.SetRangePadding(n)
+	function M.GetTryDistance() return CFG.TRY_DISTANCE_PADDING end
+	function M.SetTryDistance(n)
 		n = math.clamp(n, 0, 5)
-		CFG.RANGE_PADDING = n
-		CFG.WIDTH_PADDING = n / 3
+		CFG.TRY_DISTANCE_PADDING = n
 		return n
 	end
 	function M.Destroy()
@@ -810,8 +817,43 @@ if Aimbot then genv.KvG_Aimbot = Aimbot end
 ------------------------------------------------------------------ MATCH AUDIO
 -- Confirmed live: MatchState.onEliminated(fn) -> fn({revision,victimId,killerId,round,matchId,kind});
 -- MatchState.get() balik nil pas gak dalam match, dan sesaat sebelum nil itu s.teams = {{id,score,players},...}.
--- Asset id suara masih KOSONG (rbxassetid://0) -- isi dengan id kamu sendiri di CFG di bawah.
+-- Asset id suara diisi langsung dari menu (tab Sounds), disimpan ke file jadi nyangkut antar-load.
+local SOUND_CFG_FOLDER = "KvG_Menu"
+local SOUND_CFG_PATH = "KvG_Menu/sounds.json"
+local HttpService = game:GetService("HttpService")
+
+local function loadSoundCfg()
+	if type(isfile) ~= "function" or type(readfile) ~= "function" then return nil end
+	local ok, exists = pcall(isfile, SOUND_CFG_PATH)
+	if not (ok and exists) then return nil end
+	local okR, raw = pcall(readfile, SOUND_CFG_PATH)
+	if not okR then return nil end
+	local okJ, data = pcall(HttpService.JSONDecode, HttpService, raw)
+	if okJ and type(data) == "table" then return data end
+	return nil
+end
+
+local function saveSoundCfg(data)
+	if type(writefile) ~= "function" then return false end
+	if type(makefolder) == "function" and type(isfolder) == "function" then
+		pcall(function() if not isfolder(SOUND_CFG_FOLDER) then makefolder(SOUND_CFG_FOLDER) end end)
+	end
+	local okJ, encoded = pcall(HttpService.JSONEncode, HttpService, data)
+	if not okJ then return false end
+	local okW = pcall(writefile, SOUND_CFG_PATH, encoded)
+	return okW
+end
+
+local function normalizeSoundId(s)
+	s = tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", "")
+	if s == "" then return "rbxassetid://0" end
+	if s:match("^%d+$") then return "rbxassetid://" .. s end
+	if s:match("^rbxassetid://%d+$") then return s end
+	return nil
+end
+
 local MatchAudio = safeBuild("MatchAudio", function() return (function()
+	local saved = loadSoundCfg()
 	local CFG = {
 		ENABLED = true,
 		VOLUME = 0.6,
@@ -820,6 +862,13 @@ local MatchAudio = safeBuild("MatchAudio", function() return (function()
 		SOUND_LOSE = "rbxassetid://0",
 		POLL_INTERVAL = 0.5,
 	}
+	if saved then
+		if type(saved.volume) == "number" then CFG.VOLUME = math.clamp(saved.volume, 0, 1) end
+		if saved.enabled ~= nil then CFG.ENABLED = saved.enabled == true end
+		if type(saved.firstBlood) == "string" then CFG.SOUND_FIRST_BLOOD = saved.firstBlood end
+		if type(saved.win) == "string" then CFG.SOUND_WIN = saved.win end
+		if type(saved.lose) == "string" then CFG.SOUND_LOSE = saved.lose end
+	end
 
 	local MatchState = Shared.MatchState
 
@@ -905,6 +954,16 @@ local MatchAudio = safeBuild("MatchAudio", function() return (function()
 		end
 	end
 
+	local function persist()
+		saveSoundCfg({
+			volume = CFG.VOLUME,
+			enabled = CFG.ENABLED,
+			firstBlood = CFG.SOUND_FIRST_BLOOD,
+			win = CFG.SOUND_WIN,
+			lose = CFG.SOUND_LOSE,
+		})
+	end
+
 	local conn
 	local lastPollAt = -math.huge
 	local M = {}
@@ -924,15 +983,45 @@ local MatchAudio = safeBuild("MatchAudio", function() return (function()
 		if conn then conn:Disconnect(); conn = nil end
 		if unsubEliminated then pcall(unsubEliminated); unsubEliminated = nil end
 	end
-	function M.Toggle() CFG.ENABLED = not CFG.ENABLED end
+	function M.Toggle()
+		CFG.ENABLED = not CFG.ENABLED
+		persist()
+	end
 	function M.Status()
-		return { enabled = CFG.ENABLED, status = lastStatus, volume = CFG.VOLUME }
+		return { enabled = CFG.ENABLED, status = lastStatus, volume = CFG.VOLUME,
+			firstBlood = CFG.SOUND_FIRST_BLOOD, win = CFG.SOUND_WIN, lose = CFG.SOUND_LOSE }
 	end
 	function M.GetVolume() return CFG.VOLUME end
 	function M.SetVolume(v)
 		v = math.clamp(v, 0, 1)
 		CFG.VOLUME = v
+		persist()
 		return v
+	end
+	-- kind: "firstBlood" | "win" | "lose". Terima ID angka polos atau "rbxassetid://<id>".
+	function M.SetSoundId(kind, raw)
+		local normalized = normalizeSoundId(raw)
+		if not normalized then return false, "format tidak valid" end
+		if kind == "firstBlood" then
+			CFG.SOUND_FIRST_BLOOD = normalized
+			sndFirstBlood.SoundId = normalized
+		elseif kind == "win" then
+			CFG.SOUND_WIN = normalized
+			sndWin.SoundId = normalized
+		elseif kind == "lose" then
+			CFG.SOUND_LOSE = normalized
+			sndLose.SoundId = normalized
+		else
+			return false, "kind tidak dikenal"
+		end
+		persist()
+		return true, normalized
+	end
+	function M.GetSoundId(kind)
+		if kind == "firstBlood" then return CFG.SOUND_FIRST_BLOOD end
+		if kind == "win" then return CFG.SOUND_WIN end
+		if kind == "lose" then return CFG.SOUND_LOSE end
+		return nil
 	end
 	function M.Destroy()
 		M.Disable()
@@ -956,30 +1045,62 @@ gui.ResetOnSpawn = false
 gui.DisplayOrder = 100
 gui.Parent = parent
 
+local ACCENT = Color3.fromRGB(86, 147, 255)
+local BG_PANEL = Color3.fromRGB(20, 20, 25)
+local BG_ROW = Color3.fromRGB(32, 32, 39)
+local BG_CONTROL = Color3.fromRGB(44, 44, 52)
+local GREEN = Color3.fromRGB(58, 180, 105)
+local RED = Color3.fromRGB(200, 70, 70)
+
 local pill = Instance.new("TextButton")
-pill.Size = UDim2.fromOffset(46, 46)
-pill.Position = UDim2.new(0, 12, 0.5, -23)
+pill.Size = UDim2.fromOffset(48, 48)
+pill.Position = UDim2.new(0, 12, 0.5, -24)
 pill.Text = "KvG"
 pill.Font = Enum.Font.GothamBold
 pill.TextSize = 14
 pill.TextColor3 = Color3.new(1, 1, 1)
-pill.BackgroundColor3 = Color3.fromRGB(35, 35, 40)
+pill.BackgroundColor3 = Color3.fromRGB(28, 28, 34)
 pill.BorderSizePixel = 0
+pill.AutoButtonColor = false
 pill.Parent = gui
 Instance.new("UICorner", pill).CornerRadius = UDim.new(1, 0)
+do
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = ACCENT
+	stroke.Thickness = 1.5
+	stroke.Transparency = 0.3
+	stroke.Parent = pill
+end
 
 local panel = Instance.new("Frame")
-panel.Size = UDim2.fromOffset(280, 230)
+panel.Size = UDim2.fromOffset(300, 340)
 panel.AnchorPoint = Vector2.new(0.5, 0.5)
 panel.Position = UDim2.new(0.5, 0, 0.5, 0)
-panel.BackgroundColor3 = Color3.fromRGB(24, 24, 28)
+panel.BackgroundColor3 = BG_PANEL
 panel.BorderSizePixel = 0
 panel.Parent = gui
-Instance.new("UICorner", panel).CornerRadius = UDim.new(0, 10)
+Instance.new("UICorner", panel).CornerRadius = UDim.new(0, 12)
+do
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Color3.fromRGB(55, 55, 65)
+	stroke.Thickness = 1
+	stroke.Parent = panel
+end
+
+local titleBar = Instance.new("TextLabel")
+titleBar.Size = UDim2.new(1, -16, 0, 22)
+titleBar.Position = UDim2.new(0, 8, 0, 4)
+titleBar.BackgroundTransparency = 1
+titleBar.Text = "KvG Menu"
+titleBar.Font = Enum.Font.GothamBold
+titleBar.TextSize = 13
+titleBar.TextColor3 = Color3.fromRGB(160, 170, 190)
+titleBar.TextXAlignment = Enum.TextXAlignment.Left
+titleBar.Parent = panel
 
 local tabBar = Instance.new("Frame")
 tabBar.Size = UDim2.new(1, -16, 0, 30)
-tabBar.Position = UDim2.new(0, 8, 0, 8)
+tabBar.Position = UDim2.new(0, 8, 0, 30)
 tabBar.BackgroundTransparency = 1
 tabBar.Parent = panel
 
@@ -993,7 +1114,8 @@ local function makeTabButton(text, posX, w)
 	b.Font = Enum.Font.GothamBold
 	b.TextSize = 11
 	b.TextColor3 = Color3.new(1, 1, 1)
-	b.BackgroundColor3 = Color3.fromRGB(45, 45, 52)
+	b.BackgroundColor3 = BG_CONTROL
+	b.AutoButtonColor = false
 	b.BorderSizePixel = 0
 	b.Parent = tabBar
 	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
@@ -1003,45 +1125,56 @@ for i, name in ipairs(TAB_NAMES) do
 	tabButtons[name] = makeTabButton(name, (i - 1) / 4, 1 / 4)
 end
 
-local function makeStepperRow(parentFrame, yPos, label, getFn, setFn, step, fmt)
+local function roundedRow(parentFrame, yPos, height)
 	local row = Instance.new("Frame")
-	row.Size = UDim2.new(1, 0, 0, 28)
+	row.Size = UDim2.new(1, 0, 0, height)
 	row.Position = UDim2.new(0, 0, 0, yPos)
-	row.BackgroundTransparency = 1
+	row.BackgroundColor3 = BG_ROW
+	row.BorderSizePixel = 0
 	row.Parent = parentFrame
+	Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
+	return row
+end
+
+local function makeStepperRow(parentFrame, yPos, label, getFn, setFn, step, fmt)
+	local row = roundedRow(parentFrame, yPos, 30)
 
 	local minus = Instance.new("TextButton")
-	minus.Size = UDim2.fromOffset(28, 28)
+	minus.Size = UDim2.fromOffset(26, 22)
+	minus.Position = UDim2.new(0, 4, 0.5, -11)
 	minus.Text = "-"
 	minus.Font = Enum.Font.GothamBold
 	minus.TextSize = 16
 	minus.TextColor3 = Color3.new(1, 1, 1)
-	minus.BackgroundColor3 = Color3.fromRGB(55, 55, 62)
+	minus.BackgroundColor3 = BG_CONTROL
+	minus.AutoButtonColor = false
 	minus.BorderSizePixel = 0
 	minus.Parent = row
-	Instance.new("UICorner", minus).CornerRadius = UDim.new(0, 6)
+	Instance.new("UICorner", minus).CornerRadius = UDim.new(0, 5)
 
 	local lbl = Instance.new("TextLabel")
-	lbl.Size = UDim2.new(1, -124, 1, 0)
-	lbl.Position = UDim2.new(0, 32, 0, 0)
+	lbl.Size = UDim2.new(1, -128, 1, 0)
+	lbl.Position = UDim2.new(0, 34, 0, 0)
 	lbl.BackgroundTransparency = 1
-	lbl.TextColor3 = Color3.new(1, 1, 1)
-	lbl.Font = Enum.Font.GothamBold
-	lbl.TextSize = 13
+	lbl.TextColor3 = Color3.fromRGB(225, 228, 235)
+	lbl.Font = Enum.Font.Gotham
+	lbl.TextSize = 12
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
 	lbl.Text = label .. ": " .. fmt(getFn())
 	lbl.Parent = row
 
 	local plus = Instance.new("TextButton")
-	plus.Size = UDim2.fromOffset(28, 28)
-	plus.Position = UDim2.new(1, -28, 0, 0)
+	plus.Size = UDim2.fromOffset(26, 22)
+	plus.Position = UDim2.new(1, -30, 0.5, -11)
 	plus.Text = "+"
 	plus.Font = Enum.Font.GothamBold
 	plus.TextSize = 16
 	plus.TextColor3 = Color3.new(1, 1, 1)
-	plus.BackgroundColor3 = Color3.fromRGB(55, 55, 62)
+	plus.BackgroundColor3 = BG_CONTROL
+	plus.AutoButtonColor = false
 	plus.BorderSizePixel = 0
 	plus.Parent = row
-	Instance.new("UICorner", plus).CornerRadius = UDim.new(0, 6)
+	Instance.new("UICorner", plus).CornerRadius = UDim.new(0, 5)
 
 	minus.Activated:Connect(function()
 		local n = setFn(getFn() - step)
@@ -1053,10 +1186,72 @@ local function makeStepperRow(parentFrame, yPos, label, getFn, setFn, step, fmt)
 	end)
 end
 
-local function makePage(engine, steppers)
+-- kind dipakai sebagai argumen pertama ke setFn(kind, text)
+local function makeTextInputRow(parentFrame, yPos, label, kind, getFn, setFn)
+	local row = roundedRow(parentFrame, yPos, 30)
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(0, 72, 1, 0)
+	lbl.Position = UDim2.new(0, 8, 0, 0)
+	lbl.BackgroundTransparency = 1
+	lbl.TextColor3 = Color3.fromRGB(225, 228, 235)
+	lbl.Font = Enum.Font.Gotham
+	lbl.TextSize = 11
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.Text = label
+	lbl.Parent = row
+
+	local box = Instance.new("TextBox")
+	box.Size = UDim2.new(1, -168, 1, -8)
+	box.Position = UDim2.new(0, 80, 0, 4)
+	box.BackgroundColor3 = BG_CONTROL
+	box.TextColor3 = Color3.new(1, 1, 1)
+	box.PlaceholderText = "rbxassetid:// atau angka ID"
+	box.PlaceholderColor3 = Color3.fromRGB(130, 130, 140)
+	box.Font = Enum.Font.Code
+	box.TextSize = 11
+	box.ClearTextOnFocus = false
+	box.Text = getFn(kind) or ""
+	box.Parent = row
+	Instance.new("UICorner", box).CornerRadius = UDim.new(0, 5)
+	do
+		local pad = Instance.new("UIPadding")
+		pad.PaddingLeft = UDim.new(0, 6)
+		pad.PaddingRight = UDim.new(0, 6)
+		pad.Parent = box
+	end
+
+	local setBtn = Instance.new("TextButton")
+	setBtn.Size = UDim2.new(0, 70, 1, -8)
+	setBtn.Position = UDim2.new(1, -74, 0, 4)
+	setBtn.Text = "Set"
+	setBtn.Font = Enum.Font.GothamBold
+	setBtn.TextSize = 12
+	setBtn.TextColor3 = Color3.new(1, 1, 1)
+	setBtn.BackgroundColor3 = ACCENT
+	setBtn.AutoButtonColor = false
+	setBtn.BorderSizePixel = 0
+	setBtn.Parent = row
+	Instance.new("UICorner", setBtn).CornerRadius = UDim.new(0, 5)
+
+	local function apply()
+		local ok, result = setFn(kind, box.Text)
+		if ok then
+			box.Text = result
+			setBtn.BackgroundColor3 = GREEN
+		else
+			setBtn.BackgroundColor3 = RED
+		end
+		task.delay(0.6, function() if setBtn.Parent then setBtn.BackgroundColor3 = ACCENT end end)
+	end
+	setBtn.Activated:Connect(apply)
+	box.FocusLost:Connect(function(enterPressed) if enterPressed then apply() end end)
+end
+
+local function makePage(engine, rows)
 	local page = Instance.new("Frame")
-	page.Size = UDim2.new(1, -16, 1, -48)
-	page.Position = UDim2.new(0, 8, 0, 46)
+	page.Size = UDim2.new(1, -16, 1, -72)
+	page.Position = UDim2.new(0, 8, 0, 68)
 	page.BackgroundTransparency = 1
 	page.Parent = panel
 
@@ -1065,24 +1260,29 @@ local function makePage(engine, steppers)
 	toggleBtn.Font = Enum.Font.GothamBold
 	toggleBtn.TextSize = 14
 	toggleBtn.TextColor3 = Color3.new(1, 1, 1)
+	toggleBtn.AutoButtonColor = false
 	toggleBtn.BorderSizePixel = 0
 	toggleBtn.Parent = page
-	Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 6)
+	Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 7)
 	toggleBtn.Activated:Connect(engine.Toggle)
 
 	local y = 38
-	for _, st in ipairs(steppers or {}) do
-		makeStepperRow(page, y, st.label, st.get, st.set, st.step, st.fmt)
-		y += 32
+	for _, row in ipairs(rows or {}) do
+		if row.kind == "text" then
+			makeTextInputRow(page, y, row.label, row.id, row.get, row.set)
+		else
+			makeStepperRow(page, y, row.label, row.get, row.set, row.step, row.fmt)
+		end
+		y += 34
 	end
 
 	local status = Instance.new("TextLabel")
 	status.Size = UDim2.new(1, 0, 1, -y)
 	status.Position = UDim2.new(0, 0, 0, y)
 	status.BackgroundTransparency = 1
-	status.TextColor3 = Color3.new(1, 1, 1)
+	status.TextColor3 = Color3.fromRGB(180, 185, 195)
 	status.Font = Enum.Font.Code
-	status.TextSize = 12
+	status.TextSize = 11
 	status.TextXAlignment = Enum.TextXAlignment.Left
 	status.TextYAlignment = Enum.TextYAlignment.Top
 	status.TextWrapped = true
@@ -1096,25 +1296,30 @@ local studs = function(n) return string.format("%.1f studs", n) end
 
 local pages = {}
 if AutoShoot then
-	local p, b, s = makePage(AutoShoot, { { label = "Persen kena", get = AutoShoot.GetHitChance, set = AutoShoot.SetHitChance, step = 5, fmt = pct } })
+	local p, b, s = makePage(AutoShoot, { { kind = "stepper", label = "Persen kena", get = AutoShoot.GetHitChance, set = AutoShoot.SetHitChance, step = 5, fmt = pct } })
 	pages.AutoShoot = { page = p, btn = b, status = s }
 else
 	tabButtons.AutoShoot.Visible = false
 end
 if AutoKnife then
-	local p, b, s = makePage(AutoKnife, { { label = "Jangkauan +", get = AutoKnife.GetRangePadding, set = AutoKnife.SetRangePadding, step = 0.5, fmt = studs } })
+	local p, b, s = makePage(AutoKnife, { { kind = "stepper", label = "Jarak coba tebas +", get = AutoKnife.GetTryDistance, set = AutoKnife.SetTryDistance, step = 0.5, fmt = studs } })
 	pages.AutoKnife = { page = p, btn = b, status = s }
 else
 	tabButtons.AutoKnife.Visible = false
 end
 if Aimbot then
-	local p, b, s = makePage(Aimbot, { { label = "Persen kena", get = Aimbot.GetHitChance, set = Aimbot.SetHitChance, step = 5, fmt = pct } })
+	local p, b, s = makePage(Aimbot, { { kind = "stepper", label = "Persen kena", get = Aimbot.GetHitChance, set = Aimbot.SetHitChance, step = 5, fmt = pct } })
 	pages.Aimbot = { page = p, btn = b, status = s }
 else
 	tabButtons.Aimbot.Visible = false
 end
 if MatchAudio then
-	local p, b, s = makePage(MatchAudio, { { label = "Volume", get = MatchAudio.GetVolume, set = MatchAudio.SetVolume, step = 0.1, fmt = function(n) return math.floor(n * 100) .. "%" end } })
+	local p, b, s = makePage(MatchAudio, {
+		{ kind = "stepper", label = "Volume", get = MatchAudio.GetVolume, set = MatchAudio.SetVolume, step = 0.1, fmt = function(n) return math.floor(n * 100) .. "%" end },
+		{ kind = "text", label = "First blood", id = "firstBlood", get = MatchAudio.GetSoundId, set = MatchAudio.SetSoundId },
+		{ kind = "text", label = "Menang", id = "win", get = MatchAudio.GetSoundId, set = MatchAudio.SetSoundId },
+		{ kind = "text", label = "Kalah", id = "lose", get = MatchAudio.GetSoundId, set = MatchAudio.SetSoundId },
+	})
 	pages.Sounds = { page = p, btn = b, status = s }
 else
 	tabButtons.Sounds.Visible = false
@@ -1127,7 +1332,7 @@ local function setTab(name)
 	if not pages[name] then return end
 	for n, p in pairs(pages) do p.page.Visible = (n == name) end
 	for n, b in pairs(tabButtons) do
-		b.BackgroundColor3 = (n == name) and Color3.fromRGB(70, 130, 180) or Color3.fromRGB(45, 45, 52)
+		b.BackgroundColor3 = (n == name) and ACCENT or BG_CONTROL
 	end
 	activeTab = name
 end
@@ -1194,28 +1399,28 @@ hbConn = RunService.Heartbeat:Connect(function()
 	if pages.AutoShoot then
 		local ss = AutoShoot.Status()
 		pages.AutoShoot.btn.Text = ("AutoShoot [K]: %s"):format(ss.enabled and "ON" or "OFF")
-		pages.AutoShoot.btn.BackgroundColor3 = ss.enabled and Color3.fromRGB(40, 160, 80) or Color3.fromRGB(160, 50, 50)
+		pages.AutoShoot.btn.BackgroundColor3 = ss.enabled and GREEN or RED
 		pages.AutoShoot.status.Text = ("status: %s\nshots: %d (kena %d / meleset %d)\nteam: %s")
 			:format(tostring(ss.status), ss.shots or 0, ss.hits or 0, ss.misses or 0, tostring(ss.team))
 	end
 	if pages.AutoKnife then
 		local ks = AutoKnife.Status()
 		pages.AutoKnife.btn.Text = ("AutoKnife [J]: %s"):format(ks.enabled and "ON" or "OFF")
-		pages.AutoKnife.btn.BackgroundColor3 = ks.enabled and Color3.fromRGB(40, 160, 80) or Color3.fromRGB(160, 50, 50)
+		pages.AutoKnife.btn.BackgroundColor3 = ks.enabled and GREEN or RED
 		pages.AutoKnife.status.Text = ("status: %s\ntebasan: %d | auto-equip: %d\nteam: %s")
 			:format(tostring(ks.status), ks.melee or 0, ks.autoEquip or 0, tostring(ks.team))
 	end
 	if pages.Aimbot then
 		local as = Aimbot.Status()
 		pages.Aimbot.btn.Text = ("Aimbot [L]: %s"):format(as.enabled and "ON" or "OFF")
-		pages.Aimbot.btn.BackgroundColor3 = as.enabled and Color3.fromRGB(40, 160, 80) or Color3.fromRGB(160, 50, 50)
+		pages.Aimbot.btn.BackgroundColor3 = as.enabled and GREEN or RED
 		pages.Aimbot.status.Text = ("status: %s\nredirect: %d (kena %d / meleset %d)")
 			:format(tostring(as.status), (as.hits or 0) + (as.misses or 0), as.hits or 0, as.misses or 0)
 	end
 	if pages.Sounds then
 		local ms = MatchAudio.Status()
 		pages.Sounds.btn.Text = ("Sounds: %s"):format(ms.enabled and "ON" or "MUTED")
-		pages.Sounds.btn.BackgroundColor3 = ms.enabled and Color3.fromRGB(40, 160, 80) or Color3.fromRGB(160, 50, 50)
+		pages.Sounds.btn.BackgroundColor3 = ms.enabled and GREEN or RED
 		pages.Sounds.status.Text = ("status: %s"):format(tostring(ms.status))
 	end
 end)
