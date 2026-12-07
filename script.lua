@@ -1,4 +1,4 @@
--- KvG Menu v7
+-- KvG Menu v8
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -883,6 +883,7 @@ local MatchAudio = safeBuild("MatchAudio", function() return (function()
 	local sndFirstBlood = makeSound(CFG.SOUND_FIRST_BLOOD)
 	local sndWin = makeSound(CFG.SOUND_WIN)
 	local sndLose = makeSound(CFG.SOUND_LOSE)
+	local sndPreview = makeSound("rbxassetid://0") -- dipakai khusus buat fitur "dengerin dulu"
 
 	local function playSafe(snd)
 		if not CFG.ENABLED then return end
@@ -909,11 +910,54 @@ local MatchAudio = safeBuild("MatchAudio", function() return (function()
 	local lastSnapshot = nil
 	local lastStatus = "idle"
 
+	-- PENTING (bug fix v8): sebelumnya tiap kali MatchState.get() ngasih tabel yang
+	-- KEBETULAN belum punya .teams/.participants (misal sesaat pas transisi antar-ROUND,
+	-- bukan match beneran abis), kode lama nganggep itu "match selesai" dan mainin
+	-- suara menang/kalah -- makanya kedengeran tiap ronde. Sekarang HANYA s == nil yang
+	-- beneran valid (pcall sukses, hasilnya nil) yang dihitung sebagai "match selesai".
+	-- Tabel yang datanya lagi kosong sementara cuma dilewatin tick itu doang, lastSnapshot
+	-- gak direset, jadi gak ngerusak keputusan menang/kalah pas match beneran berakhir.
 	local function pollOnce()
 		local okReq, s = pcall(MatchState.get)
 		if not okReq then return end
-		if type(s) == "table" and type(s.teams) == "table" then
-			local myTeamId = nil
+
+		if s == nil then
+			if lastSnapshot then
+				local bestTeam, bestScore, tie = nil, -math.huge, false
+				for _, team in pairs(lastSnapshot.teams) do
+					if type(team) == "table" and type(team.score) == "number" then
+						if team.score > bestScore then
+							bestTeam, bestScore, tie = team.id, team.score, false
+						elseif team.score == bestScore then
+							tie = true
+						end
+					end
+				end
+				if bestTeam and not tie then
+					if bestTeam == lastSnapshot.myTeamId then
+						lastStatus = "match selesai: MENANG"
+						playSafe(sndWin)
+					else
+						lastStatus = "match selesai: KALAH"
+						playSafe(sndLose)
+					end
+				else
+					lastStatus = "match selesai: skor seri, suara dilewati"
+				end
+				lastSnapshot = nil
+			else
+				lastStatus = "lobby"
+			end
+			return
+		end
+
+		if type(s) ~= "table" then
+			lastStatus = "MatchState.get() balikin tipe tak terduga, tick ini dilewati"
+			return
+		end
+
+		if type(s.teams) == "table" then
+			local myTeamId = lastSnapshot and lastSnapshot.myTeamId or nil
 			if type(s.participants) == "table" then
 				for _, pt in pairs(s.participants) do
 					if type(pt) == "table" and pt.userId == lp.UserId then myTeamId = pt.teamId end
@@ -922,36 +966,8 @@ local MatchAudio = safeBuild("MatchAudio", function() return (function()
 			if myTeamId then
 				lastSnapshot = { teams = s.teams, myTeamId = myTeamId }
 			end
-			lastStatus = "in match (phase=" .. tostring(s.phase) .. ")"
-			return
 		end
-
-		if lastSnapshot then
-			local bestTeam, bestScore, tie = nil, -math.huge, false
-			for _, team in pairs(lastSnapshot.teams) do
-				if type(team) == "table" and type(team.score) == "number" then
-					if team.score > bestScore then
-						bestTeam, bestScore, tie = team.id, team.score, false
-					elseif team.score == bestScore then
-						tie = true
-					end
-				end
-			end
-			if bestTeam and not tie then
-				if bestTeam == lastSnapshot.myTeamId then
-					lastStatus = "match selesai: MENANG"
-					playSafe(sndWin)
-				else
-					lastStatus = "match selesai: KALAH"
-					playSafe(sndLose)
-				end
-			else
-				lastStatus = "match selesai: skor seri, suara dilewati"
-			end
-			lastSnapshot = nil
-		else
-			lastStatus = "lobby"
-		end
+		lastStatus = "in match (phase=" .. tostring(s.phase) .. ")"
 	end
 
 	local function persist()
@@ -1023,11 +1039,28 @@ local MatchAudio = safeBuild("MatchAudio", function() return (function()
 		if kind == "lose" then return CFG.SOUND_LOSE end
 		return nil
 	end
+	-- Dengerin dulu sebelum di-"Set": mainin ID yang lagi diketik, terlepas dari CFG.ENABLED
+	-- (ini aksi eksplisit dari menu, bukan event otomatis), dan gak ngubah sound resmi.
+	function M.Preview(raw)
+		local normalized = normalizeSoundId(raw)
+		if not normalized or normalized == "rbxassetid://0" then
+			return false, "ID kosong/format tidak valid"
+		end
+		sndPreview.SoundId = normalized
+		sndPreview.Volume = CFG.VOLUME
+		local ok = pcall(function()
+			sndPreview:Stop()
+			sndPreview:Play()
+		end)
+		if not ok then return false, "gagal play (cek ID valid & approved)" end
+		return true, normalized
+	end
 	function M.Destroy()
 		M.Disable()
 		pcall(function() sndFirstBlood:Destroy() end)
 		pcall(function() sndWin:Destroy() end)
 		pcall(function() sndLose:Destroy() end)
+		pcall(function() sndPreview:Destroy() end)
 		if genv.KvG_MatchAudio == M then genv.KvG_MatchAudio = nil end
 	end
 	M.Enable()
@@ -1186,8 +1219,9 @@ local function makeStepperRow(parentFrame, yPos, label, getFn, setFn, step, fmt)
 	end)
 end
 
--- kind dipakai sebagai argumen pertama ke setFn(kind, text)
-local function makeTextInputRow(parentFrame, yPos, label, kind, getFn, setFn)
+-- kind dipakai sebagai argumen pertama ke setFn(kind, text). previewFn(text) opsional,
+-- buat "dengerin dulu" ID yang lagi diketik sebelum di-Set.
+local function makeTextInputRow(parentFrame, yPos, label, kind, getFn, setFn, previewFn)
 	local row = roundedRow(parentFrame, yPos, 30)
 
 	local lbl = Instance.new("TextLabel")
@@ -1202,7 +1236,7 @@ local function makeTextInputRow(parentFrame, yPos, label, kind, getFn, setFn)
 	lbl.Parent = row
 
 	local box = Instance.new("TextBox")
-	box.Size = UDim2.new(1, -168, 1, -8)
+	box.Size = UDim2.new(1, -178, 1, -8)
 	box.Position = UDim2.new(0, 80, 0, 4)
 	box.BackgroundColor3 = BG_CONTROL
 	box.TextColor3 = Color3.new(1, 1, 1)
@@ -1221,9 +1255,22 @@ local function makeTextInputRow(parentFrame, yPos, label, kind, getFn, setFn)
 		pad.Parent = box
 	end
 
+	local previewBtn = Instance.new("TextButton")
+	previewBtn.Size = UDim2.new(0, 26, 1, -8)
+	previewBtn.Position = UDim2.new(1, -94, 0, 4)
+	previewBtn.Text = "\240\159\148\138"
+	previewBtn.Font = Enum.Font.GothamBold
+	previewBtn.TextSize = 13
+	previewBtn.TextColor3 = Color3.new(1, 1, 1)
+	previewBtn.BackgroundColor3 = BG_CONTROL
+	previewBtn.AutoButtonColor = false
+	previewBtn.BorderSizePixel = 0
+	previewBtn.Parent = row
+	Instance.new("UICorner", previewBtn).CornerRadius = UDim.new(0, 5)
+
 	local setBtn = Instance.new("TextButton")
-	setBtn.Size = UDim2.new(0, 70, 1, -8)
-	setBtn.Position = UDim2.new(1, -74, 0, 4)
+	setBtn.Size = UDim2.new(0, 60, 1, -8)
+	setBtn.Position = UDim2.new(1, -64, 0, 4)
 	setBtn.Text = "Set"
 	setBtn.Font = Enum.Font.GothamBold
 	setBtn.TextSize = 12
@@ -1246,6 +1293,14 @@ local function makeTextInputRow(parentFrame, yPos, label, kind, getFn, setFn)
 	end
 	setBtn.Activated:Connect(apply)
 	box.FocusLost:Connect(function(enterPressed) if enterPressed then apply() end end)
+
+	if previewFn then
+		previewBtn.Activated:Connect(function()
+			local ok = previewFn(box.Text)
+			previewBtn.BackgroundColor3 = ok and GREEN or RED
+			task.delay(0.6, function() if previewBtn.Parent then previewBtn.BackgroundColor3 = BG_CONTROL end end)
+		end)
+	end
 end
 
 local function makePage(engine, rows)
@@ -1269,7 +1324,7 @@ local function makePage(engine, rows)
 	local y = 38
 	for _, row in ipairs(rows or {}) do
 		if row.kind == "text" then
-			makeTextInputRow(page, y, row.label, row.id, row.get, row.set)
+			makeTextInputRow(page, y, row.label, row.id, row.get, row.set, row.preview)
 		else
 			makeStepperRow(page, y, row.label, row.get, row.set, row.step, row.fmt)
 		end
@@ -1316,9 +1371,9 @@ end
 if MatchAudio then
 	local p, b, s = makePage(MatchAudio, {
 		{ kind = "stepper", label = "Volume", get = MatchAudio.GetVolume, set = MatchAudio.SetVolume, step = 0.1, fmt = function(n) return math.floor(n * 100) .. "%" end },
-		{ kind = "text", label = "First blood", id = "firstBlood", get = MatchAudio.GetSoundId, set = MatchAudio.SetSoundId },
-		{ kind = "text", label = "Menang", id = "win", get = MatchAudio.GetSoundId, set = MatchAudio.SetSoundId },
-		{ kind = "text", label = "Kalah", id = "lose", get = MatchAudio.GetSoundId, set = MatchAudio.SetSoundId },
+		{ kind = "text", label = "First blood", id = "firstBlood", get = MatchAudio.GetSoundId, set = MatchAudio.SetSoundId, preview = MatchAudio.Preview },
+		{ kind = "text", label = "Menang", id = "win", get = MatchAudio.GetSoundId, set = MatchAudio.SetSoundId, preview = MatchAudio.Preview },
+		{ kind = "text", label = "Kalah", id = "lose", get = MatchAudio.GetSoundId, set = MatchAudio.SetSoundId, preview = MatchAudio.Preview },
 	})
 	pages.Sounds = { page = p, btn = b, status = s }
 else
