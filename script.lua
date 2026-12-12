@@ -909,6 +909,7 @@ local MatchAudio = safeBuild("MatchAudio", function() return (function()
 
 	local lastSnapshot = nil
 	local lastStatus = "idle"
+	local lastPreviewInfo = "belum ada ID yang dicoba"
 
 	-- PENTING (bug fix v8): sebelumnya tiap kali MatchState.get() ngasih tabel yang
 	-- KEBETULAN belum punya .teams/.participants (misal sesaat pas transisi antar-ROUND,
@@ -1005,7 +1006,8 @@ local MatchAudio = safeBuild("MatchAudio", function() return (function()
 	end
 	function M.Status()
 		return { enabled = CFG.ENABLED, status = lastStatus, volume = CFG.VOLUME,
-			firstBlood = CFG.SOUND_FIRST_BLOOD, win = CFG.SOUND_WIN, lose = CFG.SOUND_LOSE }
+			firstBlood = CFG.SOUND_FIRST_BLOOD, win = CFG.SOUND_WIN, lose = CFG.SOUND_LOSE,
+			previewInfo = lastPreviewInfo }
 	end
 	function M.GetVolume() return CFG.VOLUME end
 	function M.SetVolume(v)
@@ -1041,10 +1043,14 @@ local MatchAudio = safeBuild("MatchAudio", function() return (function()
 	end
 	-- Dengerin dulu sebelum di-"Set": mainin ID yang lagi diketik, terlepas dari CFG.ENABLED
 	-- (ini aksi eksplisit dari menu, bukan event otomatis), dan gak ngubah sound resmi.
+	-- IsPlaying selalu true begitu :Play() dipanggil walau asetnya gagal kebuka (ID salah,
+	-- bukan audio, atau gak approved) -- jadi tunggu IsLoaded sampai 2 detik buat tau beneran
+	-- valid apa nggak, bukan cuma asumsi dari IsPlaying.
 	function M.Preview(raw)
 		local normalized = normalizeSoundId(raw)
 		if not normalized or normalized == "rbxassetid://0" then
-			return false, "ID kosong/format tidak valid"
+			lastPreviewInfo = "ID kosong/format tidak valid"
+			return false, lastPreviewInfo
 		end
 		sndPreview.SoundId = normalized
 		sndPreview.Volume = CFG.VOLUME
@@ -1052,9 +1058,23 @@ local MatchAudio = safeBuild("MatchAudio", function() return (function()
 			sndPreview:Stop()
 			sndPreview:Play()
 		end)
-		if not ok then return false, "gagal play (cek ID valid & approved)" end
-		return true, normalized
+		if not ok then
+			lastPreviewInfo = normalized .. ": gagal play (cek ID valid & approved)"
+			return false, lastPreviewInfo
+		end
+		local loaded = false
+		for _ = 1, 20 do
+			if sndPreview.IsLoaded then loaded = true; break end
+			task.wait(0.1)
+		end
+		if loaded then
+			lastPreviewInfo = normalized .. ": OK, durasi " .. string.format("%.1f", sndPreview.TimeLength) .. "s"
+			return true, normalized
+		end
+		lastPreviewInfo = normalized .. ": GAK KEBUKA (ID salah / bukan audio / gak approved)"
+		return false, normalized
 	end
+	function M.LastPreviewInfo() return lastPreviewInfo end
 	function M.Destroy()
 		M.Disable()
 		pcall(function() sndFirstBlood:Destroy() end)
@@ -1398,53 +1418,53 @@ for _, name in ipairs(TAB_NAMES) do
 	if pages[name] then setTab(name); break end
 end
 
-local dragChangedConn, dragInputChangedConn
+local dragBeganConn, dragChangedConn, dragEndedConn
 do
 	local dragging = false
-	local dragInput, dragStart, startPos
 	local moved = false
+	local dragStart, startPos
 	local DRAG_THRESHOLD = 6
 	local TOGGLE_DEBOUNCE = 0.2
 	local lastToggleAt = -math.huge
 
-	local function update(input)
-		local delta = input.Position - dragStart
-		if delta.Magnitude > DRAG_THRESHOLD then moved = true end
-		pill.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
-	end
-
-	pill.InputBegan:Connect(function(input)
+	dragBeganConn = pill.InputBegan:Connect(function(input)
 		if Shared.internalFire then return end
 		if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then
 			return
 		end
-		local apos, asize = pill.AbsolutePosition, pill.AbsoluteSize
-		local inBounds = input.Position.X >= apos.X and input.Position.X <= apos.X + asize.X
-			and input.Position.Y >= apos.Y and input.Position.Y <= apos.Y + asize.Y
-		if not inBounds then return end
-
 		dragging = true
 		moved = false
 		dragStart = input.Position
 		startPos = pill.Position
-		dragInput = input
-		if dragChangedConn then dragChangedConn:Disconnect() end
-		dragChangedConn = input.Changed:Connect(function()
-			if input.UserInputState == Enum.UserInputState.End then
-				dragging = false
-				if not moved and not Shared.internalFire then
-					local now = os.clock()
-					if now - lastToggleAt >= TOGGLE_DEBOUNCE then
-						lastToggleAt = now
-						panel.Visible = not panel.Visible
-					end
-				end
-			end
-		end)
 	end)
-	dragInputChangedConn = UserInputService.InputChanged:Connect(function(input)
-		if dragging and input == dragInput and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-			update(input)
+
+	dragChangedConn = UserInputService.InputChanged:Connect(function(input)
+		if not dragging then return end
+		if input.UserInputType ~= Enum.UserInputType.MouseMovement and input.UserInputType ~= Enum.UserInputType.Touch then
+			return
+		end
+		local delta = input.Position - dragStart
+		if delta.Magnitude > DRAG_THRESHOLD then moved = true end
+		pill.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+	end)
+
+	-- UserInputService.InputEnded (bukan pill.InputEnded atau input.Changed per-objek): .Changed
+	-- per-InputObject kebukti gak reliable di executor ini (1 klik asli numbuk ~18x di debug test),
+	-- dan bandingin identitas InputObject tombol vs gerakan mouse itu dua objek beda yang gak
+	-- pernah match -- itu sebabnya drag versi lama gak pernah jalan sama sekali. Sekarang cuma
+	-- gate pake flag dragging biasa, jauh lebih tahan banting.
+	dragEndedConn = UserInputService.InputEnded:Connect(function(input)
+		if not dragging then return end
+		if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then
+			return
+		end
+		dragging = false
+		if not moved and not Shared.internalFire then
+			local now = os.clock()
+			if now - lastToggleAt >= TOGGLE_DEBOUNCE then
+				lastToggleAt = now
+				panel.Visible = not panel.Visible
+			end
 		end
 	end)
 end
@@ -1476,15 +1496,16 @@ hbConn = RunService.Heartbeat:Connect(function()
 		local ms = MatchAudio.Status()
 		pages.Sounds.btn.Text = ("Sounds: %s"):format(ms.enabled and "ON" or "MUTED")
 		pages.Sounds.btn.BackgroundColor3 = ms.enabled and GREEN or RED
-		pages.Sounds.status.Text = ("status: %s"):format(tostring(ms.status))
+		pages.Sounds.status.Text = ("status: %s\ncek ID terakhir: %s"):format(tostring(ms.status), tostring(ms.previewInfo))
 	end
 end)
 
 local MenuM = {}
 function MenuM.Destroy()
 	if hbConn then hbConn:Disconnect(); hbConn = nil end
+	if dragBeganConn then dragBeganConn:Disconnect(); dragBeganConn = nil end
 	if dragChangedConn then dragChangedConn:Disconnect(); dragChangedConn = nil end
-	if dragInputChangedConn then dragInputChangedConn:Disconnect(); dragInputChangedConn = nil end
+	if dragEndedConn then dragEndedConn:Disconnect(); dragEndedConn = nil end
 	if AutoShoot then pcall(AutoShoot.Destroy) end
 	if AutoKnife then pcall(AutoKnife.Destroy) end
 	if Aimbot then pcall(Aimbot.Destroy) end
