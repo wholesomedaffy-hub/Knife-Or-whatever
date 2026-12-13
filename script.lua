@@ -907,48 +907,25 @@ local MatchAudio = safeBuild("MatchAudio", function() return (function()
 		if ok and type(unsub) == "function" then unsubEliminated = unsub end
 	end
 
-	local lastSnapshot = nil
+	local myTeamId = nil
+	local lastTeamScores = nil -- {teamId -> score}, direset tiap kali keluar match (s == nil)
 	local lastStatus = "idle"
 	local lastPreviewInfo = "belum ada ID yang dicoba"
 
-	-- PENTING (bug fix v8): sebelumnya tiap kali MatchState.get() ngasih tabel yang
-	-- KEBETULAN belum punya .teams/.participants (misal sesaat pas transisi antar-ROUND,
-	-- bukan match beneran abis), kode lama nganggep itu "match selesai" dan mainin
-	-- suara menang/kalah -- makanya kedengeran tiap ronde. Sekarang HANYA s == nil yang
-	-- beneran valid (pcall sukses, hasilnya nil) yang dihitung sebagai "match selesai".
-	-- Tabel yang datanya lagi kosong sementara cuma dilewatin tick itu doang, lastSnapshot
-	-- gak direset, jadi gak ngerusak keputusan menang/kalah pas match beneran berakhir.
+	-- v12: ganti dari "mainin win/lose SEKALI pas seluruh match selesai (s == nil)" jadi
+	-- "mainin win/lose TIAP RONDE", dideteksi dari kenaikan s.teams[i].score dibanding tick
+	-- sebelumnya. ASUMSI BELUM DIVERIFIKASI LIVE: score tiap tim naik persis 1 pas ronde itu
+	-- berakhir (dipakai juga buat nentuin pemenang match keseluruhan di versi lama) -- kalau di
+	-- game aslinya score bisa naik karena hal lain (bonus, dsb) atau ada field round/roundWinner
+	-- terpisah yang lebih akurat, ini perlu dicek ulang via Superbia begitu reconnect.
 	local function pollOnce()
 		local okReq, s = pcall(MatchState.get)
 		if not okReq then return end
 
 		if s == nil then
-			if lastSnapshot then
-				local bestTeam, bestScore, tie = nil, -math.huge, false
-				for _, team in pairs(lastSnapshot.teams) do
-					if type(team) == "table" and type(team.score) == "number" then
-						if team.score > bestScore then
-							bestTeam, bestScore, tie = team.id, team.score, false
-						elseif team.score == bestScore then
-							tie = true
-						end
-					end
-				end
-				if bestTeam and not tie then
-					if bestTeam == lastSnapshot.myTeamId then
-						lastStatus = "match selesai: MENANG"
-						playSafe(sndWin)
-					else
-						lastStatus = "match selesai: KALAH"
-						playSafe(sndLose)
-					end
-				else
-					lastStatus = "match selesai: skor seri, suara dilewati"
-				end
-				lastSnapshot = nil
-			else
-				lastStatus = "lobby"
-			end
+			lastStatus = lastTeamScores and "lobby (match selesai)" or "lobby"
+			lastTeamScores = nil
+			myTeamId = nil
 			return
 		end
 
@@ -957,18 +934,48 @@ local MatchAudio = safeBuild("MatchAudio", function() return (function()
 			return
 		end
 
-		if type(s.teams) == "table" then
-			local myTeamId = lastSnapshot and lastSnapshot.myTeamId or nil
-			if type(s.participants) == "table" then
-				for _, pt in pairs(s.participants) do
-					if type(pt) == "table" and pt.userId == lp.UserId then myTeamId = pt.teamId end
+		if type(s.participants) == "table" then
+			for _, pt in pairs(s.participants) do
+				if type(pt) == "table" and pt.userId == lp.UserId and pt.teamId ~= nil then
+					myTeamId = pt.teamId
 				end
 			end
-			if myTeamId then
-				lastSnapshot = { teams = s.teams, myTeamId = myTeamId }
+		end
+
+		if type(s.teams) ~= "table" then
+			lastStatus = "in match (phase=" .. tostring(s.phase) .. "), teams belum ada"
+			return
+		end
+
+		local roundStatus = nil
+		if lastTeamScores then
+			for _, team in pairs(s.teams) do
+				if type(team) == "table" and team.id ~= nil and type(team.score) == "number" then
+					local prev = lastTeamScores[team.id]
+					if prev and team.score > prev then
+						if myTeamId and team.id == myTeamId then
+							roundStatus = "ronde selesai: MENANG (skor " .. tostring(team.score) .. ")"
+							playSafe(sndWin)
+						elseif myTeamId then
+							roundStatus = "ronde selesai: KALAH (skor lawan " .. tostring(team.score) .. ")"
+							playSafe(sndLose)
+						else
+							roundStatus = "ronde selesai tapi teamId lokal belum diketahui, suara dilewati"
+						end
+					end
+				end
 			end
 		end
-		lastStatus = "in match (phase=" .. tostring(s.phase) .. ")"
+
+		local newScores = {}
+		for _, team in pairs(s.teams) do
+			if type(team) == "table" and team.id ~= nil and type(team.score) == "number" then
+				newScores[team.id] = team.score
+			end
+		end
+		lastTeamScores = newScores
+
+		lastStatus = roundStatus or ("in match (phase=" .. tostring(s.phase) .. ")")
 	end
 
 	local function persist()
