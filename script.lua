@@ -894,14 +894,21 @@ local MatchAudio = safeBuild("MatchAudio", function() return (function()
 		pcall(function() snd:Play() end)
 	end
 
-	local lastEliminatedMatchId = nil
+	-- v13: "first blood" sebelumnya cuma sekali per MATCH (dikunci ke data.matchId doang), makanya
+	-- gak bunyi lagi pas ronde 2, 3, dst. Field onEliminated sudah konfirmasi live punya data.round
+	-- (lihat catatan di atas), jadi sekarang dikunci ke kombinasi (matchId, round): begitu elimination
+	-- pertama dari ronde itu masuk (round baru ATAU matchId baru), baru dibunyiin, biar "first blood"
+	-- bener-bener nandain kill pertama TIAP RONDE, bukan cuma kill pertama di seluruh match.
+	local lastFirstBloodMatchId = nil
+	local lastFirstBloodRound = nil
 	local unsubEliminated = nil
 	local function installEliminatedHook()
 		local ok, unsub = pcall(function()
 			return MatchState.onEliminated(function(data)
 				if type(data) ~= "table" then return end
-				if data.matchId ~= lastEliminatedMatchId then
-					lastEliminatedMatchId = data.matchId
+				if data.matchId ~= lastFirstBloodMatchId or data.round ~= lastFirstBloodRound then
+					lastFirstBloodMatchId = data.matchId
+					lastFirstBloodRound = data.round
 					playSafe(sndFirstBlood)
 				end
 			end)
