@@ -816,8 +816,10 @@ if Aimbot then genv.KvG_Aimbot = Aimbot end
 
 ------------------------------------------------------------------ MATCH AUDIO
 -- Confirmed live: MatchState.onEliminated(fn) -> fn({revision,victimId,killerId,round,matchId,kind});
--- MatchState.get() balik nil pas gak dalam match, dan sesaat sebelum nil itu s.teams = {{id,score,players},...}.
--- Asset id suara diisi langsung dari menu (tab Sounds), disimpan ke file jadi nyangkut antar-load.
+-- MatchState.get() balik snapshot tabel {participants,teams,phase,round,mapId,...} pas lagi dalam
+-- match, dan nil pas di lobby. s.round = nomor ronde berjalan, s.teams[i].score = jumlah ronde yang
+-- udah dimenangin tim itu (dikonfirmasi live: Red score=1, Blue score=3, s.round=5 -> 4 ronde kelar,
+-- totalnya pas sama skor, BUKAN cuma dipake buat nentuin pemenang match di akhir doang).
 local SOUND_CFG_FOLDER = "KvG_Menu"
 local SOUND_CFG_PATH = "KvG_Menu/sounds.json"
 local HttpService = game:GetService("HttpService")
@@ -909,15 +911,16 @@ local MatchAudio = safeBuild("MatchAudio", function() return (function()
 
 	local myTeamId = nil
 	local lastTeamScores = nil -- {teamId -> score}, direset tiap kali keluar match (s == nil)
+	local lastRound = nil
 	local lastStatus = "idle"
 	local lastPreviewInfo = "belum ada ID yang dicoba"
 
-	-- v12: ganti dari "mainin win/lose SEKALI pas seluruh match selesai (s == nil)" jadi
-	-- "mainin win/lose TIAP RONDE", dideteksi dari kenaikan s.teams[i].score dibanding tick
-	-- sebelumnya. ASUMSI BELUM DIVERIFIKASI LIVE: score tiap tim naik persis 1 pas ronde itu
-	-- berakhir (dipakai juga buat nentuin pemenang match keseluruhan di versi lama) -- kalau di
-	-- game aslinya score bisa naik karena hal lain (bonus, dsb) atau ada field round/roundWinner
-	-- terpisah yang lebih akurat, ini perlu dicek ulang via Superbia begitu reconnect.
+	-- v12: mainin win/lose TIAP RONDE, dideteksi dari kenaikan s.teams[i].score dibanding tick
+	-- sebelumnya. Dikonfirmasi LIVE lewat Superbia (bukan tebakan): s.round (nomor ronde berjalan)
+	-- naik tiap ronde abis, dan jumlah s.teams[i].score di semua tim persis sama dengan jumlah
+	-- ronde yang udah kelar (s.round - 1) -- jadi tiap ronde kelar, SATU tim doang yang score-nya
+	-- naik persis 1. lastRound dicatat cuma buat status/debug, bukan buat nentuin menang/kalah --
+	-- yang nentuin tetep perbandingan skor, biar tahan walau s.round sempat keskip/delay sejenak.
 	local function pollOnce()
 		local okReq, s = pcall(MatchState.get)
 		if not okReq then return end
@@ -926,6 +929,7 @@ local MatchAudio = safeBuild("MatchAudio", function() return (function()
 			lastStatus = lastTeamScores and "lobby (match selesai)" or "lobby"
 			lastTeamScores = nil
 			myTeamId = nil
+			lastRound = nil
 			return
 		end
 
@@ -942,8 +946,10 @@ local MatchAudio = safeBuild("MatchAudio", function() return (function()
 			end
 		end
 
+		if type(s.round) == "number" then lastRound = s.round end
+
 		if type(s.teams) ~= "table" then
-			lastStatus = "in match (phase=" .. tostring(s.phase) .. "), teams belum ada"
+			lastStatus = "in match (ronde=" .. tostring(s.round) .. ", phase=" .. tostring(s.phase) .. "), teams belum ada"
 			return
 		end
 
@@ -954,10 +960,10 @@ local MatchAudio = safeBuild("MatchAudio", function() return (function()
 					local prev = lastTeamScores[team.id]
 					if prev and team.score > prev then
 						if myTeamId and team.id == myTeamId then
-							roundStatus = "ronde selesai: MENANG (skor " .. tostring(team.score) .. ")"
+							roundStatus = "ronde " .. tostring(s.round) .. " selesai: MENANG (skor " .. tostring(team.score) .. ")"
 							playSafe(sndWin)
 						elseif myTeamId then
-							roundStatus = "ronde selesai: KALAH (skor lawan " .. tostring(team.score) .. ")"
+							roundStatus = "ronde " .. tostring(s.round) .. " selesai: KALAH (skor lawan " .. tostring(team.score) .. ")"
 							playSafe(sndLose)
 						else
 							roundStatus = "ronde selesai tapi teamId lokal belum diketahui, suara dilewati"
@@ -975,7 +981,7 @@ local MatchAudio = safeBuild("MatchAudio", function() return (function()
 		end
 		lastTeamScores = newScores
 
-		lastStatus = roundStatus or ("in match (phase=" .. tostring(s.phase) .. ")")
+		lastStatus = roundStatus or ("in match (ronde=" .. tostring(s.round) .. ", phase=" .. tostring(s.phase) .. ")")
 	end
 
 	local function persist()
